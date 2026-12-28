@@ -2373,8 +2373,12 @@ class HardeningTests(unittest.TestCase):
         self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", "cat > .env <<'EOF'", "\tEOF", pw, "EOF")))  # tabs only with <<-
         two = ["cat <<'ONE' <<'TWO'", "first", "ONE", pw, "TWO"]
         self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *two)))  # the second body is literal too
-        mixed = ["cat <<ONE <<'TWO'", "DATABASE_" + "PASSWORD=$DB_PASSWORD", "ONE", pw, "TWO", "DATABASE_" + "PASSWORD=$DB_PASSWORD"]
-        self.assertEqual([f[1] for f in r.scan_for_secrets(diff_adding("install.sh", *mixed))], [5])  # only TWO's body is literal
+        mixed = ["cat <<ONE <<'TWO'", "x=1", "ONE", pw, "TWO", "DATABASE_" + "PASSWORD=$DB_PASSWORD"]
+        self.assertEqual([f[1] for f in r.scan_for_secrets(diff_adding("install.sh", *mixed))], [5])  # after TWO: expanding again
+        shift = ["mask=$((1 << 2)); cat > .env <<'EOF'", pw, "EOF"]
+        self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *shift)))  # an arithmetic shift holds nothing open
+        nested = ['python3 - <<PY "$(cat <<\'ENV\'', pw, "ENV", ')"', "import sys; print(sys.argv[1])", "PY"]
+        self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *nested)))  # the nested quoted body is literal
         enc = "https://api.company.internal/login?pass%77" + "ord=R7m2%26v9Qx2" + "P8Ws5Cu"
         self.assertTrue(r.scan_for_secrets("", texts=[("PR description", enc)]))
         self.assertTrue(r.scan_for_secrets(diff_adding("docs/api.md", enc)))

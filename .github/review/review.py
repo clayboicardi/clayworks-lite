@@ -1985,7 +1985,7 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
             state = ps_here[side]
             if not state:
                 return False
-            return bool(state[1]) if state[0] == "ps" else bool(state[1][0][0])
+            return bool(state[1]) if state[0] == "ps" else any(literal for literal, _, _ in state[1])
 
         pem_run: dict[str, list[Finding]] = {"old": [], "new": []}
         emitted: set[int] = set()  # a context line sits in both sides' runs: report it once
@@ -2062,12 +2062,12 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
                 if state and state[0] == "ps":
                     if PS_HERE_END_RE.match(content):
                         ps_here[side] = None
-                elif state:  # each heredoc ends at a line that IS its delimiter (`<<-` allows leading tabs, nothing else)
-                    _, delimiter, dash = state[1][0]
-                    if (content.lstrip("\t") if dash else content) == delimiter:
-                        state[1].pop(0)  # `cat <<'ONE' <<'TWO'`: the next body follows
-                        if not state[1]:
-                            ps_here[side] = None
+                elif state:  # a line that IS a pending delimiter closes that heredoc (`<<-` allows leading tabs only)
+                    # in any order: nesting (`<<PY "$(cat <<'ENV'`) and arithmetic (`$((1 << 2))`) make text order
+                    # unreliable, so the body stays literal while any quoted heredoc is pending
+                    state[1][:] = [e for e in state[1] if (content.lstrip("\t") if e[2] else content) != e[1]]
+                    if not any(literal for literal, _, _ in state[1]):
+                        ps_here[side] = None
                 elif POWERSHELL_FILE_RE.search(side_path[side]) and PS_HERE_START_RE.search(content):
                     ps_here[side] = ("ps", content.rstrip().endswith("@'"), "")
                 elif not is_code[side]:  # shell, Markdown, config: `cout << 'x'` in source is no heredoc
@@ -2077,6 +2077,8 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
                     live = live_shell_positions(content, [o.start() for o in openers], shell) if openers else {}
                     queue = [[any(q in o.group(2) for q in "'\"\\"), heredoc_delimiter(o.group(2)), bool(o.group(1))]
                              for o in openers if live[o.start()]]
+                    if len(queue) > 64:  # no real command has this many: stay literal to the hunk's end, in bounded time
+                        queue = [[True, UNMATCHABLE_DELIMITER, False]]
                     if any(literal for literal, _, _ in queue):
                         ps_here[side] = ("sh", queue)
             removed = line.startswith("-")
