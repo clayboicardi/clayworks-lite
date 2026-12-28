@@ -1870,6 +1870,11 @@ def live_shell_positions(text: str, stops, shell: bool = True) -> dict:
             elif text.startswith("$(", i):
                 frames.append(["sub", ""])
                 i += 1
+            elif ch == "`" and shell:  # a backtick substitution runs inside double quotes too
+                if kind == "tick":
+                    frames.pop()
+                else:
+                    frames.append(["tick", ""])
         elif text.startswith("$(", i):
             frames.append(["sub", ""])
             i += 1

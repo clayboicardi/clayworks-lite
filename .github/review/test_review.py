@@ -2376,6 +2376,9 @@ class HardeningTests(unittest.TestCase):
         mixed = ["cat <<ONE <<'TWO'", "x=1", "ONE", pw, "TWO", "DATABASE_" + "PASSWORD=$DB_PASSWORD"]
         self.assertEqual([f[1] for f in r.scan_for_secrets(diff_adding("install.sh", *mixed))], [5])  # after TWO: expanding again
         shift = ["mask=$((1 << 2)); cat > .env <<'EOF'", pw, "EOF"]
+        dq_tick = ['config="`cat <<\'EOF\'', pw, "EOF", '`"']
+        self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *dq_tick)))  # backticks run inside double quotes
+        self.assertEqual(r.scan_for_secrets(diff_adding("docs/setup.md", 'Run "`cat <<\'EOF\'`" first.', "DATABASE_" + "PASSWORD=$DB_PASSWORD")), [])
         self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *shift)))  # an arithmetic shift holds nothing open
         nested = ['python3 - <<PY "$(cat <<\'ENV\'', pw, "ENV", ')"', "import sys; print(sys.argv[1])", "PY"]
         self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *nested)))  # the nested quoted body is literal
