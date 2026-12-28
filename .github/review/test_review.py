@@ -2263,6 +2263,21 @@ class HardeningTests(unittest.TestCase):
         for line in ("$DATABASE_" + "PASSWORD = $env:DATABASE_PASSWORD", "${DATABASE_" + "PASSWORD:-}",
                      "$API_" + "KEY = ${env:API_KEY}", "$api_" + "token = $script:ApiToken"):
             self.assertEqual(r.scan_for_secrets(diff_adding("setup.ps1", line)), [], line)
+        lit = "$My.Str0ng" + "Passw0rd"
+        for name, line in (("deploy.sh", "export DATABASE_" + "PASSWORD='" + lit + "'"), ("deploy.sh", "export DATABASE_" + "PASSWORD=" + lit),
+                           ("setup.ps1", "$DATABASE_" + "PASSWORD = '" + lit + "'")):
+            self.assertTrue(r.scan_for_secrets(diff_adding(name, line)), line)
+        inner = "redirect_uri=https%3A%2F%2Fexample.com%2Fcallback"
+        for lit_ref in ("$Corp.Winter", "$env:DB_PASSWORD"):  # single quotes never expand: literal text
+            self.assertTrue(r.scan_for_secrets(diff_adding("setup.ps1", "$DATABASE_" + "PASSWORD = '" + lit_ref + "'")), lit_ref)
+        winter = "$Corp" + ".Winter"
+        self.assertTrue(r.scan_for_secrets(diff_adding("setup.ps1", "$DATABASE_" + "PASSWORD = \"" + winter + "\"")))  # no lookup in a string
+        nested = "response = requests.get('https://api.example.com/export?" + inner + "&access_token=YOUR_ACCESS_TOKEN').json()"
+        self.assertEqual(r.scan_for_secrets(diff_adding("docs/hooks.md", nested)), [])
+        split = "r = requests.get('https://api.x.io/e?' + q + '&access_token=YOUR_ACCESS_TOKEN').json()"
+        self.assertEqual(r.scan_for_secrets(diff_adding("docs/hooks.md", split)), [])
+        decoy = "x = 'https://a.io'; curl \"https://b.io/l?pass" + "word=my-password'.R7m2v9Qx2\""
+        self.assertTrue(r.scan_for_secrets(diff_adding("docs/hooks.md", decoy)))  # an even count: the quote opens nothing
         dq = 'curl "https://api.internal/login?pass' + "word=my-password'.R7m2v9Qx2" + '"'
         self.assertTrue(r.scan_for_secrets("", texts=[("PR description", dq)]))  # no single-quoted literal around it
         self.assertEqual(r.scan_for_secrets(diff_adding("client.py", "API_" + "KEY = DEFAULT_API_KEY_V2# fallback")), [])

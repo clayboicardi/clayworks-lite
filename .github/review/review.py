@@ -955,8 +955,11 @@ RESOURCE_REF_RE = re.compile(
 
 # a PowerShell scoped variable or environment lookup: $env:DATABASE_PASSWORD, $script:Token, ${env:API_KEY}
 POWERSHELL_REF_RE = re.compile(r"\$(?:\{(?:env|script|global|local|using|private):[A-Za-z_]\w*\}"
-                               r"|(?:env|script|global|local|using|private):[A-Za-z_]\w*"
-                               r"|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[(?:'[^'\n]{0,80}'|\"[^\"\n]{0,80}\"|\d{1,6})\]){1,8})", re.I)
+                               r"|(?:env|script|global|local|using|private):[A-Za-z_]\w*)", re.I)
+# an unquoted PowerShell member or index lookup ($config.DatabasePassword, $cred.Password, $cfg['ApiKey']) whose member
+# names are plain words: `$My.Str0ngPassw0rd` is a variable plus literal text in bash, so it stays a candidate
+POWERSHELL_MEMBER_RE = re.compile(r"\$[A-Za-z_]\w*(?:\.(?:[A-Z]?[a-z]+|[A-Z]+(?![a-z]))+\d{0,2}"
+                                  r"|\[(?:'[A-Za-z_][A-Za-z0-9_ ]{0,60}'|\"[A-Za-z_][A-Za-z0-9_ ]{0,60}\"|\d{1,6})\]){1,8}")
 
 
 def exempt_value(value: str, quote: str, code: bool = False) -> bool:
@@ -965,7 +968,8 @@ def exempt_value(value: str, quote: str, code: bool = False) -> bool:
     in a `.env`, shell, YAML or INI file is a literal too, so `NAME_KEY=CORRECT_HORSE_BATTERY_STAPLE` and
     `NAME_KEY=correct.horse.battery.staple` there are candidates."""
     return (is_reference(value, quote) or placeholder_only(value) or non_secret_literal(value)
-            or bool(POWERSHELL_REF_RE.fullmatch(value))
+            or (quote != "'" and bool(POWERSHELL_REF_RE.fullmatch(value)))  # single quotes never expand
+            or (not quote and bool(POWERSHELL_MEMBER_RE.fullmatch(value)))
             or (bool(RESOURCE_REF_RE.fullmatch(value)) and not embedded_credential(value))
             or (code and not quote and bool(SCREAMING_RE.fullmatch(value) or member_path_like(value))))
 
@@ -1156,14 +1160,17 @@ def cut_query_value(value: str) -> str:
 APOSTROPHE_END_RE = re.compile(r"([^']*)'(?:[)\]},;+.:]|$)")
 
 
-def single_quoted_url(line: str, pos: int) -> bool:
-    """Whether the URL holding the parameter at `pos` opens with a single quote (`get('https://...`), the only case in
-    which an apostrophe inside its query can be the literal's own closing quote."""
-    scheme_end = line.rfind("://", 0, pos)
-    start = scheme_end
-    while start > 0 and (line[start - 1].isalnum() or line[start - 1] in "+.-"):
-        start -= 1
-    return scheme_end > 0 and start > 0 and line[start - 1] == "'"
+QUOTED_SCHEME_RE = re.compile(r"'[A-Za-z][A-Za-z0-9+.\-]*://")
+
+
+def closes_single_quoted_url(line: str, apostrophe: int) -> bool:
+    """Whether the apostrophe at `apostrophe` closes a single-quoted literal holding a URL: an odd number of apostrophes
+    from the latest `'scheme://` up to it (`get('https://x/?' + q + '&access_token=YOUR_TOKEN')` too). In a curl
+    argument in double quotes no apostrophe opens the URL, so an apostrophe in its password belongs to the password."""
+    opener = None
+    for opener in QUOTED_SCHEME_RE.finditer(line, 0, apostrophe):
+        pass
+    return opener is not None and line.count("'", opener.start(), apostrophe) % 2 == 1
 
 
 def explicit_reference(value: str) -> bool:
@@ -1203,7 +1210,9 @@ class UrlQueryCredential:
             for m in CREDENTIAL_PARAM_RE.finditer(line, first):
                 value = cut_query_value(m.group("v"))
                 # trimming only helps recognise a reference; detection judges the value with its own punctuation
-                quoted = APOSTROPHE_END_RE.match(value) if single_quoted_url(line, m.start()) else None
+                quoted = APOSTROPHE_END_RE.match(value)
+                if quoted and not closes_single_quoted_url(line, m.start("v") + len(quoted.group(1))):
+                    quoted = None
                 if any(explicit_reference(v) or explicit_reference(trim_query_value(v))
                        for v in (value, quoted.group(1) if quoted else value)):
                     continue
