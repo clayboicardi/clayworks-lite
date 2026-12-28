@@ -1124,9 +1124,10 @@ def embedded_credential(value: str, fstring: bool = False) -> bool:
 
 # a documentation placeholder for a query value: YOUR_ACCESS_TOKEN, your-api-key, <token>, {{TOKEN}}
 DOC_PLACEHOLDER_RE = re.compile(r"(?i)(?:your|my|insert|replace)[_\-][A-Za-z_\-]{1,60}|<[A-Za-z_\- ]{1,60}>|\{\{\s*[A-Za-z_.]{1,60}\s*\}\}")
-# a URL, keeping `{...}` interpolations whole (`{settings['TOKEN']}`, `${cfg["t"]}`) so lookup exemptions see all of them
+# a URL, keeping `{...}` interpolations whole (`{settings['TOKEN']}`, `${cfg["t"]}`) so lookup exemptions see all of them;
+# a brace that isn't one (`{{TENANT}}`) is an ordinary character, so the scan never stops short of a later parameter
 URL_QUERY_RE = re.compile(r"""(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*://"""
-                          r"""(?:\$?\{[^{}\n]{0,200}\}|[^\s"'`<>()\[\]{}]){1,2000}+""")
+                          r"""(?:\$?\{[^{}\n]{0,200}\}|[^\s"'`<>()\[\]]){1,2000}+""")
 
 
 class UrlQueryCredential:

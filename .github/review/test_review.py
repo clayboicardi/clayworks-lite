@@ -2219,6 +2219,10 @@ class HardeningTests(unittest.TestCase):
         self.assertTrue(r.scan_for_secrets("", texts=[("PR description", "see https://api.x.io/e?access" + "_token=" + tail)]))
         self.assertTrue(r.scan_for_secrets(diff_adding("client.js", 'u = "https://api.x.io/e?access%5F' + "token=" + tail + '"')))
         self.assertTrue(r.scan_for_secrets("", texts=[("PR description", "https://api.x.io/e?access%5F" + "token=" + tail)]))
+        templated = "https://api.company.internal/export?tenant={{TENANT}}&access" + "_token=" + tail
+        self.assertTrue(r.scan_for_secrets(diff_adding("docs/api.md", templated)))  # a {{...}} before it doesn't end the URL
+        self.assertTrue(r.scan_for_secrets("", texts=[("PR description", templated)]))
+        self.assertEqual(r.scan_for_secrets(diff_adding("docs/api.md", "https://api.x.io/e?tenant={{TENANT}}&access_token={{TOKEN}}")), [])
         for line in ('const url = `https://api.x.io/export?access_token=${process.env.TOKEN}`;',
                      'url = f"https://api.internal/export?access_token=' + "{settings['TOKEN']}" + '"',
                      'const u = `https://api.internal/export?access_token=${settings["TOKEN"]}`;',
