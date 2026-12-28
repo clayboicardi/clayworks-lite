@@ -962,6 +962,8 @@ POWERSHELL_REF_RE = re.compile(r"\$(?:\{(?:env|script|global|local|using|private
 POWERSHELL_FILE_RE = re.compile(r"\.ps(?:m|d)?1$", re.I)
 IN_POWERSHELL = contextvars.ContextVar("in_powershell", default=False)  # set by secret_name for a .ps1/.psm1/.psd1 line
 PS_ASSIGNMENT = contextvars.ContextVar("ps_assignment", default=False)  # the name being judged carries a `$` sigil
+# right before a name: `$` or a scoped `$script:` / `$global:` / `$local:` / `$private:` / `$using:` prefix
+PS_SIGIL_RE = re.compile(r"\$(?:(?:script|global|local|private|using):)?$", re.I)
 PS_HERE_START_RE = re.compile(r"@['\"]\s*$")  # a here-string opens at the end of a line
 PS_HERE_END_RE = re.compile(r"\s*['\"]@")  # and closes at the start of one
 POWERSHELL_MEMBER_RE = re.compile(r"\$[A-Za-z_]\w*(?:\.[A-Za-z_]\w*"
@@ -1512,7 +1514,7 @@ class EnvAssignment:
 
     def search(self, text: str, code: bool = False):
         for m in self.RUN.finditer(text):
-            sigil = PS_ASSIGNMENT.set(m.start(1) > 0 and text[m.start(1) - 1] == "$")
+            sigil = PS_ASSIGNMENT.set(bool(PS_SIGIL_RE.search(text, max(0, m.start(1) - 9), m.start(1))))
             try:
                 if self._credential(text, m.group(1), m.end(), ":" in m.group(), "\n" in m.group(), code):
                     return m
@@ -1522,7 +1524,7 @@ class EnvAssignment:
             if self._credential(text, m.group(1), m.end(), False, False, False):
                 return m
         for m in self.LOWER_RUN.finditer(text):  # a lowercase key: a literal in a config file, a quoted literal in source
-            sigil = PS_ASSIGNMENT.set(m.start(1) > 0 and text[m.start(1) - 1] == "$")
+            sigil = PS_ASSIGNMENT.set(bool(PS_SIGIL_RE.search(text, max(0, m.start(1) - 9), m.start(1))))
             try:
                 if not m.group(1).isupper() and self._credential(text, m.group(1), m.end(), ":" in m.group(), "\n" in m.group(), code, True):
                     return m
@@ -1886,6 +1888,7 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
                 for side in ("old", "new"):
                     literal_run[side] = []  # fragments from different places in the file never join
                     public_block[side] = False
+                    ps_here[side] = False  # the unseen lines between hunks may have closed it
                     end_pem_run(side, None)
                 name = file_secret(path, line, code=False)  # the hunk header's trailing function context is sent too
                 if name:

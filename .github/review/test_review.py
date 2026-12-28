@@ -2284,6 +2284,12 @@ class HardeningTests(unittest.TestCase):
         here = ["$config = @'", "DATABASE_" + "PASSWORD=$My.Str0ng" + "Passw0rd", "'@", "$config | Set-Content .env"]
         self.assertTrue(r.scan_for_secrets(diff_adding("setup.ps1", *here)))  # here-string text, not a statement
         here2 = ['$text = @"', "$DATABASE_" + "PASSWORD = $My.Str0ng" + "Passw0rd", '"@', "$DATABASE_" + "PASSWORD = $config.DatabasePassword"]
+        for line in ("$script:API_" + "KEY = $config.ApiKey", "$global:DATABASE_" + "PASSWORD = $config.DatabasePassword"):
+            self.assertEqual(r.scan_for_secrets(diff_adding("setup.ps1", line)), [], line)
+        gap = ("diff --git a/setup.ps1 b/setup.ps1\n--- a/setup.ps1\n+++ b/setup.ps1\n"
+               "@@ -1,3 +1,3 @@\n $help = @\"\n-Old help\n+New help\n"
+               "@@ -25,2 +25,2 @@\n-$API_" + "KEY = $old.ApiKey\n+$API_" + "KEY = $config.ApiKey\n")
+        self.assertEqual(r.scan_for_secrets(gap), [])  # the here-string closed somewhere in the unseen lines
         bare = "DATABASE_" + "PASSWORD=$My.Str0ng" + "Passw0rd"
         self.assertTrue(r.scan_for_secrets(diff_adding("setup.ps1", bare)))  # no `$` on the name: not a PowerShell statement
         self.assertEqual([f[1] for f in r.scan_for_secrets(diff_adding("setup.ps1", *here2))], [3])  # inside: text; after: code
