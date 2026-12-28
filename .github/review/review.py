@@ -969,7 +969,7 @@ IN_POWERSHELL = contextvars.ContextVar("in_powershell", default=False)  # set by
 PS_ASSIGNMENT = contextvars.ContextVar("ps_assignment", default=False)  # the name being judged carries a `$` sigil
 LITERAL_BODY = contextvars.ContextVar("literal_body", default=False)  # inside a quoted heredoc or @'...'@ here-string
 # a quoted heredoc opener (`<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-'EOF'`): its body never expands; an unquoted one does
-HEREDOC_WORD_RE = re.compile(r"""<<-?[ \t]*((?:[^\s'"\\<>|;&()]|'[^'\n]*'|"[^"\n]*"|\\.)+)""")
+HEREDOC_WORD_RE = re.compile(r"""(?<!<)<<(?!<)-?[ \t]*((?:[^\s'"\\<>|;&()]|'[^'\n]*'|"[^"\n]*"|\\.)+)""")
 # right before a name: `$` or a scoped `$script:` / `$global:` / `$local:` / `$private:` / `$using:` prefix
 PS_SIGIL_RE = re.compile(r"\$(?:(?:script|global|local|private|using):)?$", re.I)
 PS_HERE_START_RE = re.compile(r"@['\"]\s*$")  # a here-string opens at the end of a line
@@ -1808,8 +1808,10 @@ def live_shell_prefix(prefix: str, shell: bool = True) -> bool:
         if q == "'" or q == "span":
             if ch == ("'" if q == "'" else "`"):
                 frames[-1][1] = ""
+        elif ch == "\\":  # outside single quotes a backslash escapes the next character: `\$(` is text
+            i += 1
         elif q == '"':
-            if ch == '"' and prefix[i - 1] != "\\":
+            if ch == '"':
                 frames[-1][1] = ""
             elif prefix.startswith("$(", i):
                 frames.append(["sub", ""])
@@ -2007,7 +2009,8 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
                         word = opener.group(1)
                         if any(q in word for q in "'\"\\") and live_shell_prefix(content[:opener.start()],
                                                                                shell=not side_path[side].endswith(".md")):
-                            ps_here[side] = ("sh", True, re.sub(r"""['"]|\\(?=.)""", "", word))  # quoting doesn't expand
+                            # quote removal, ANSI-C `$'EOF'` included: the delimiter is EOF
+                            ps_here[side] = ("sh", True, re.sub(r"""\$(?=')|['"]|\\(?=.)""", "", word))
                             break
             removed = line.startswith("-")
             finding = (f"{where} (removed line)", None, name) if removed else (where, new_ln, name)

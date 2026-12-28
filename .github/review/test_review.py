@@ -2344,6 +2344,10 @@ class HardeningTests(unittest.TestCase):
             self.assertTrue(r.scan_for_secrets(diff_adding("deploy.sh", line)), line)
         for name in ("DB_PASSWORD", "API_KEY_V2", "S3_BUCKET_TOKEN", "md5sum_secret", "base64EncodedKey", "OAuth2Token"):
             self.assertEqual(r.scan_for_secrets(diff_adding("deploy.sh", "DATABASE_" + "PASSWORD=$" + name)), [], name)
+        for opener in ('read -r response <<<"$result"', 'echo "\\$(cat <<\'EOF\'"'):
+            self.assertEqual(r.scan_for_secrets(diff_adding("install.sh", opener, ref)), [], opener)
+        ansi = ["cat <<$'EOF'", '{"enabled": true}', "EOF", ref]
+        self.assertEqual(r.scan_for_secrets(diff_adding("install.sh", *ansi)), [])  # $'EOF' closes at EOF
         live = ["x=1; cat > .env <<'EOF' # templated", var_shaped, "EOF"]
         self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *live)))  # a comment after the opener doesn't matter
         self.assertEqual(r.scan_for_secrets(diff_adding("install.sh", *after)), [])  # after the delimiter: a reference again
