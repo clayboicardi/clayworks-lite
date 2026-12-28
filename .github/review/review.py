@@ -1124,7 +1124,9 @@ def embedded_credential(value: str, fstring: bool = False) -> bool:
 
 # a documentation placeholder for a query value: YOUR_ACCESS_TOKEN, your-api-key, <token>, {{TOKEN}}
 DOC_PLACEHOLDER_RE = re.compile(r"(?i)(?:your|my|insert|replace)[_\-][A-Za-z_\-]{1,60}|<[A-Za-z_\- ]{1,60}>|\{\{\s*[A-Za-z_.]{1,60}\s*\}\}")
-URL_QUERY_RE = re.compile(r"""(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*://[^\s"'`<>()\[\]]{1,2000}""")
+# a URL, keeping `{...}` interpolations whole (`{settings['TOKEN']}`, `${cfg["t"]}`) so lookup exemptions see all of them
+URL_QUERY_RE = re.compile(r"""(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*://"""
+                          r"""(?:\$?\{[^{}\n]{0,200}\}|[^\s"'`<>()\[\]{}]){1,2000}+""")
 
 
 class UrlQueryCredential:
@@ -1132,8 +1134,9 @@ class UrlQueryCredential:
     whatever the line assigns it to; the same reference, placeholder and generic-name rules as `embedded_credential`."""
     def search(self, text: str):
         for m in URL_QUERY_RE.finditer(text):
-            if CREDENTIAL_PARAM_RE.search(m.group()) and embedded_credential(m.group(), fstring=True):
-                return m
+            for url in dict.fromkeys((m.group(), urllib.parse.unquote(m.group()))):  # `access%5Ftoken` is access_token
+                if CREDENTIAL_PARAM_RE.search(url) and embedded_credential(url, fstring=True):
+                    return m
         return None
 
 
