@@ -1790,6 +1790,21 @@ class MultiLine:
         return extra
 
 
+def live_shell_prefix(prefix: str) -> bool:
+    """Whether shell text up to a `<<` leaves it live: no comment has started (`#` at the start or after whitespace)
+    and no quote or backtick is open, so `# use cat <<'EOF'` or `echo "cat <<'EOF'"` opens no heredoc."""
+    quote = ""
+    for i, ch in enumerate(prefix):
+        if quote:
+            if ch == quote and (quote == "'" or prefix[i - 1] != "\\"):
+                quote = ""
+        elif ch in "'\"`":
+            quote = ch
+        elif ch == "#" and (i == 0 or prefix[i - 1].isspace()):
+            return False
+    return not quote
+
+
 def secret_name(text: str, code: bool = False, path: str = "", literal: bool = False) -> str | None:
     """Name of the first credential pattern found in `text`, or None. `code=True`: a source-file line. `path`, when
     given, lets language-specific rules apply (PowerShell member lookups)."""
@@ -1960,7 +1975,7 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
                     ps_here[side] = ("ps", content.rstrip().endswith("@'"), "")
                 elif not is_code[side]:  # shell, Markdown, config: `cout << 'x'` in source is no heredoc
                     opener = HEREDOC_QUOTED_RE.search(content)
-                    if opener:
+                    if opener and live_shell_prefix(content[:opener.start()]):
                         ps_here[side] = ("sh", True, next(filter(None, opener.groups())))
             removed = line.startswith("-")
             finding = (f"{where} (removed line)", None, name) if removed else (where, new_ln, name)

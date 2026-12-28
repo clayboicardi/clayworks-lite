@@ -2324,6 +2324,11 @@ class HardeningTests(unittest.TestCase):
             self.assertTrue(r.scan_for_secrets(diff_adding("docs/setup.md", *lines)), opener)
         self.assertEqual(r.scan_for_secrets(diff_adding("install.sh", "cat > .env <<EOF", var_shaped, "EOF")), [])  # expands
         after = ["cat > .env <<'EOF'", "x=1", "EOF", "DATABASE_" + "PASSWORD=$DB_PASSWORD"]
+        ref = 'export DATABASE_' + 'PASSWORD="$DATABASE_PASSWORD"'
+        for example in ("# Use cat <<'EOF' when writing literal templates.", 'echo "cat <<\'EOF\'"', "See `cat <<'EOF'` in the docs."):
+            self.assertEqual(r.scan_for_secrets(diff_adding("install.sh", example, ref)), [], example)
+        live = ["x=1; cat > .env <<'EOF' # templated", var_shaped, "EOF"]
+        self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *live)))  # a comment after the opener doesn't matter
         self.assertEqual(r.scan_for_secrets(diff_adding("install.sh", *after)), [])  # after the delimiter: a reference again
         ps = ["$t = @'", "DATABASE_" + "PASSWORD=$env:DB_PASSWORD_STRONG", "'@"]
         self.assertTrue(r.scan_for_secrets(diff_adding("setup.ps1", *ps)))  # @'...'@ keeps $env:... as text
