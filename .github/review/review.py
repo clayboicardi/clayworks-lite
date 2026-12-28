@@ -1795,22 +1795,44 @@ class MultiLine:
         return extra
 
 
+ANSI_C_ESCAPES = {"\\": "\\", "'": "'", '"': '"', "?": "?", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",
+                  "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+ANSI_C_NUMERIC_RE = re.compile(r"x([0-9A-Fa-f]{1,2})|([0-7]{1,3})")
+
+
 def heredoc_delimiter(word: str) -> str:
-    """Bash quote removal on a heredoc word: `'EOF'`, `"EOF"`, `\\EOF`, `E"OF"` and ANSI-C `$'EOF'` all end at EOF, while
-    a `$` inside quotes is kept (`'EOF$'` ends at `EOF$`)."""
+    """Bash quote removal on a heredoc word: `'EOF'`, `"EOF"`, `\\EOF`, `E"OF"` and ANSI-C `$'EOF'` all end at EOF; a
+    `$` inside quotes is kept (`'EOF$'` ends at `EOF$`) and ANSI-C escapes are decoded (`$'EOF\\\\'` ends at `EOF\\`).
+    A delimiter no line can equal (one holding a newline) keeps the body literal to the end of the hunk: a false
+    positive at worst, never a missed password."""
     out, quote, i = [], "", 0
     while i < len(word):
         ch = word[i]
-        if quote:
+        if quote == "ansi":
+            if ch == "'":
+                quote = ""
+            elif ch == "\\" and i + 1 < len(word):
+                numeric = ANSI_C_NUMERIC_RE.match(word, i + 1)
+                if word[i + 1] in ANSI_C_ESCAPES:
+                    out.append(ANSI_C_ESCAPES[word[i + 1]])
+                    i += 1
+                elif numeric:
+                    out.append(chr(int(numeric.group(1), 16) if numeric.group(1) else int(numeric.group(2), 8)))
+                    i = numeric.end() - 1
+                else:
+                    out.append(ch)
+            else:
+                out.append(ch)
+        elif quote:
             if ch == quote:
                 quote = ""
-            elif quote == '"' and ch == "\\" and i + 1 < len(word):
+            elif quote == '"' and ch == "\\" and i + 1 < len(word) and word[i + 1] in '"\\$`':
                 i += 1
                 out.append(word[i])
             else:
                 out.append(ch)
-        elif ch == "$" and word.startswith("$'", i):  # ANSI-C quoting opens here: the `$` is syntax
-            quote = "'"
+        elif word.startswith("$'", i):  # ANSI-C quoting opens here: the `$` is syntax
+            quote = "ansi"
             i += 1
         elif ch in "'\"":
             quote = ch
