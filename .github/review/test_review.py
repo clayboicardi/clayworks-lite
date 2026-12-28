@@ -2223,6 +2223,13 @@ class HardeningTests(unittest.TestCase):
         self.assertTrue(r.scan_for_secrets(diff_adding("docs/api.md", templated)))  # a {{...}} before it doesn't end the URL
         self.assertTrue(r.scan_for_secrets("", texts=[("PR description", templated)]))
         self.assertEqual(r.scan_for_secrets(diff_adding("docs/api.md", "https://api.x.io/e?tenant={{TENANT}}&access_token={{TOKEN}}")), [])
+        for leak in ('curl "https://$(hostname)/export?access' + "_token=" + tail + '"',
+                     "https://[2001:db8::1]/export?access" + "_token=" + tail):
+            self.assertTrue(r.scan_for_secrets("", texts=[("PR description", leak)]), leak)
+            self.assertTrue(r.scan_for_secrets(diff_adding("docs/api.md", leak)), leak)
+        prose = "Call https://example.com/export?access_token=YOUR_ACCESS_TOKEN."
+        self.assertEqual(r.scan_for_secrets("", texts=[("PR description", prose)]), [])
+        self.assertEqual(r.scan_for_secrets(diff_adding("docs/api.md", prose + " Then (see https://x.io/a?token=<token>).")), [])
         for line in ('const url = `https://api.x.io/export?access_token=${process.env.TOKEN}`;',
                      'url = f"https://api.internal/export?access_token=' + "{settings['TOKEN']}" + '"',
                      'const u = `https://api.internal/export?access_token=${settings["TOKEN"]}`;',

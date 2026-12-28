@@ -1124,19 +1124,42 @@ def embedded_credential(value: str, fstring: bool = False) -> bool:
 
 # a documentation placeholder for a query value: YOUR_ACCESS_TOKEN, your-api-key, <token>, {{TOKEN}}
 DOC_PLACEHOLDER_RE = re.compile(r"(?i)(?:your|my|insert|replace)[_\-][A-Za-z_\-]{1,60}|<[A-Za-z_\- ]{1,60}>|\{\{\s*[A-Za-z_.]{1,60}\s*\}\}")
-# a URL, keeping `{...}` interpolations whole (`{settings['TOKEN']}`, `${cfg["t"]}`) so lookup exemptions see all of them;
-# a brace that isn't one (`{{TENANT}}`) is an ordinary character, so the scan never stops short of a later parameter
-URL_QUERY_RE = re.compile(r"""(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*://"""
-                          r"""(?:\$?\{[^{}\n]{0,200}\}|[^\s"'`<>()\[\]]){1,2000}+""")
+# what may trail a query value without being part of it: closing quotes and brackets, sentence punctuation
+QUERY_VALUE_TRAIL = "\"'`)>]}.,;:!?"
+CLOSERS = {")": "(", ">": "<", "]": "[", "}": "{"}
+
+
+def trim_query_value(value: str) -> str:
+    """`{settings['TOKEN']}"` -> `{settings['TOKEN']}`, `YOUR_TOKEN.` -> `YOUR_TOKEN`, `<token>).` -> `<token>`: a closer
+    is trimmed only while the value has no opener left for it, so an interpolation or `<placeholder>` stays whole."""
+    end = len(value)
+    opened = {c: value.count(o) for c, o in CLOSERS.items()}  # trimming never removes an opener: counted once
+    closed = {c: value.count(c) for c in CLOSERS}
+    while end and value[end - 1] in QUERY_VALUE_TRAIL:
+        closer = value[end - 1]
+        if closer in CLOSERS:
+            if opened[closer] >= closed[closer]:
+                break
+            closed[closer] -= 1
+        end -= 1
+    return value[:end]
 
 
 class UrlQueryCredential:
-    """A credential in a URL's query string or fragment anywhere on a line (`?access_token=...`, `&client_secret=...`),
-    whatever the line assigns it to; the same reference, placeholder and generic-name rules as `embedded_credential`."""
+    """A credential query parameter (`?access_token=...`, `&client_secret=...`) anywhere after a `://` on a line, as
+    written and percent-decoded (`access%5Ftoken`), whatever the line assigns it to. There is no URL extraction to end
+    early: `$(hostname)`, `[2001:db8::1]` or `{{TENANT}}` before the parameter can't hide it. Each value is judged without
+    trailing quotes, brackets or sentence punctuation, by `embedded_credential`'s reference, placeholder and generic-name
+    rules."""
     def search(self, text: str):
-        for m in URL_QUERY_RE.finditer(text):
-            for url in dict.fromkeys((m.group(), urllib.parse.unquote(m.group()))):  # `access%5Ftoken` is access_token
-                if CREDENTIAL_PARAM_RE.search(url) and embedded_credential(url, fstring=True):
+        for line in dict.fromkeys((text, urllib.parse.unquote(text))):
+            first = line.find("://")
+            if first < 0:
+                continue
+            for m in CREDENTIAL_PARAM_RE.finditer(line, first):
+                trimmed = trim_query_value(m.group("v"))
+                piece = line[m.start():m.start("v")] + trimmed
+                if len(trimmed) >= 8 and embedded_credential(piece, fstring=True):
                     return m
         return None
 
