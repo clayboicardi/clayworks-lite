@@ -955,7 +955,8 @@ RESOURCE_REF_RE = re.compile(
 
 # a PowerShell scoped variable or environment lookup: $env:DATABASE_PASSWORD, $script:Token, ${env:API_KEY}
 POWERSHELL_REF_RE = re.compile(r"\$(?:\{(?:env|script|global|local|using|private):[A-Za-z_]\w*\}"
-                               r"|(?:env|script|global|local|using|private):[A-Za-z_]\w*)", re.I)
+                               r"|(?:env|script|global|local|using|private):[A-Za-z_]\w*"
+                               r"|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[(?:'[^'\n]{0,80}'|\"[^\"\n]{0,80}\"|\d{1,6})\]){1,8})", re.I)
 
 
 def exempt_value(value: str, quote: str, code: bool = False) -> bool:
@@ -1155,6 +1156,16 @@ def cut_query_value(value: str) -> str:
 APOSTROPHE_END_RE = re.compile(r"([^']*)'(?:[)\]},;+.:]|$)")
 
 
+def single_quoted_url(line: str, pos: int) -> bool:
+    """Whether the URL holding the parameter at `pos` opens with a single quote (`get('https://...`), the only case in
+    which an apostrophe inside its query can be the literal's own closing quote."""
+    scheme_end = line.rfind("://", 0, pos)
+    start = scheme_end
+    while start > 0 and (line[start - 1].isalnum() or line[start - 1] in "+.-"):
+        start -= 1
+    return scheme_end > 0 and start > 0 and line[start - 1] == "'"
+
+
 def explicit_reference(value: str) -> bool:
     """A lookup or documentation placeholder, never a literal: `${X}`, `{settings['X']}`, `${cfg.x}`, `YOUR_TOKEN`."""
     return bool(is_reference(value, '"') or placeholder_only(value) or is_fstring_reference(value)
@@ -1192,7 +1203,7 @@ class UrlQueryCredential:
             for m in CREDENTIAL_PARAM_RE.finditer(line, first):
                 value = cut_query_value(m.group("v"))
                 # trimming only helps recognise a reference; detection judges the value with its own punctuation
-                quoted = APOSTROPHE_END_RE.match(value)  # `...=YOUR_TOKEN').json()`: the literal ended there
+                quoted = APOSTROPHE_END_RE.match(value) if single_quoted_url(line, m.start()) else None
                 if any(explicit_reference(v) or explicit_reference(trim_query_value(v))
                        for v in (value, quoted.group(1) if quoted else value)):
                     continue
@@ -1477,6 +1488,7 @@ class EnvAssignment:
     QUOTED_SPACED = re.compile(r"(?P<q>[\"'])(?P<v>[^\s\"'\\]+(?:[ \t][^\s\"'\\]+){1,15})(?P=q)")
     SPACED_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-+/=.!@#%^&*~]*")
     UNQUOTED = re.compile(r"[^\s'\";]{0,512}")  # `#` mid-value is data: PASSWORD=R7m2#v9Qx2 (bash, dotenv)
+    UNQUOTED_CODE = re.compile(r"[^\s'\"#;]{0,512}")  # in source a `#` starts a comment: `X = DEFAULT_V2# note`
     SLASHY = re.compile(r"/([^\s/]{12,})/|\$/(\S{12,}?)/\$")  # Groovy slashy / dollar-slashy string literals
     STRICT = re.compile(r"(?=[A-Za-z0-9_\-+/]*[0-9])[A-Za-z0-9_\-+/]{16,}")
 
@@ -1527,11 +1539,11 @@ class EnvAssignment:
         elif slashy:
             value, quote, literal = slashy.group(1) or slashy.group(2), '"', True
         else:
-            value, quote = self.UNQUOTED.match(text, pos).group(), ""
+            value, quote = (self.UNQUOTED_CODE if code else self.UNQUOTED).match(text, pos).group(), ""
             if colon and self.BLOCK_SCALAR.fullmatch(value):  # YAML `NAME_KEY: |` with the scalar on the next line
                 following = self.NEXT_LINE.match(text, pos + len(value))
                 if following:
-                    value = self.UNQUOTED.match(text, following.end()).group()
+                    value = (self.UNQUOTED_CODE if code else self.UNQUOTED).match(text, following.end()).group()
                     literal = True  # block scalar content is literal text
         if lower and code and not literal:  # an unquoted lowercase value in source is an expression
             return False

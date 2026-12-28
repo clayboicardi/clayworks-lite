@@ -2263,6 +2263,12 @@ class HardeningTests(unittest.TestCase):
         for line in ("$DATABASE_" + "PASSWORD = $env:DATABASE_PASSWORD", "${DATABASE_" + "PASSWORD:-}",
                      "$API_" + "KEY = ${env:API_KEY}", "$api_" + "token = $script:ApiToken"):
             self.assertEqual(r.scan_for_secrets(diff_adding("setup.ps1", line)), [], line)
+        dq = 'curl "https://api.internal/login?pass' + "word=my-password'.R7m2v9Qx2" + '"'
+        self.assertTrue(r.scan_for_secrets("", texts=[("PR description", dq)]))  # no single-quoted literal around it
+        self.assertEqual(r.scan_for_secrets(diff_adding("client.py", "API_" + "KEY = DEFAULT_API_KEY_V2# fallback")), [])
+        for line in ("$DATABASE_" + "PASSWORD = $config.DatabasePassword", "$pass" + "word = $credential.Password",
+                     "$API_" + "KEY = $settings['ApiKey']"):
+            self.assertEqual(r.scan_for_secrets(diff_adding("setup.ps1", line)), [], line)
         src = "response = requests.get('https://api.example.com/export?access_token=YOUR_ACCESS_TOKEN').json()"
         self.assertEqual(r.scan_for_secrets(diff_adding("docs/hooks.md", src)), [])
         self.assertEqual(r.scan_for_secrets("", texts=[("PR description", src)]), [])
