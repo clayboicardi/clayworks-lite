@@ -2349,11 +2349,13 @@ class HardeningTests(unittest.TestCase):
         ansi = ["cat <<$'EOF'", '{"enabled": true}', "EOF", ref]
         dollar = ["cat > .env <<'EOF$'", "EOF", "DATABASE_" + "PASSWORD=$correct" + "horsebattery", "EOF$"]
         ansi_esc = ["cat <<$'EOF\\\\'", "EOF\\\\", "DATABASE_" + "PASSWORD=$correct" + "horsebattery", "EOF\\"]
+        bytes_esc = ["cat <<$'EOF\\xc3\\xa9'", "EOF\u00c3\u00a9", "DATABASE_" + "PASSWORD=$correct" + "horsebattery", "EOF\u00e9"]
+        self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *bytes_esc)))  # an escaped ANSI-C word never closes early
         self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *ansi_esc)))  # $'EOF\\\\' ends only at EOF\\
         self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *dollar)))  # 'EOF$' ends only at EOF$
         for word, want in (("'EOF'", "EOF"), ('"EOF"', "EOF"), ("\\EOF", "EOF"), ('E"OF"', "EOF"), ("$'EOF'", "EOF"),
                            ("'EOF$'", "EOF$"), ("'ENV-VARS'", "ENV-VARS"), ("\"A\\\"B\"", 'A"B'),
-                           ("$'EOF\\\\'", "EOF\\"), ("$'E\\x4fF'", "EOF"), ("$'E\\117F'", "EOF"), ('"A\\nB"', "A\\nB")):
+                           ("$'EOF\\\\'", "\n"), ("$'E\\x4fF'", "\n"), ("$'EOF\\xc3\\xa9'", "\n"), ('"A\\nB"', "A\\nB")):
             self.assertEqual(r.heredoc_delimiter(word), want, word)
         self.assertEqual(r.scan_for_secrets(diff_adding("install.sh", *ansi)), [])  # $'EOF' closes at EOF
         live = ["x=1; cat > .env <<'EOF' # templated", var_shaped, "EOF"]

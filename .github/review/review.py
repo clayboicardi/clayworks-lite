@@ -1795,32 +1795,22 @@ class MultiLine:
         return extra
 
 
-ANSI_C_ESCAPES = {"\\": "\\", "'": "'", '"': '"', "?": "?", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",
-                  "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
-ANSI_C_NUMERIC_RE = re.compile(r"x([0-9A-Fa-f]{1,2})|([0-7]{1,3})")
+UNMATCHABLE_DELIMITER = "\n"  # no diff line equals it: the literal body runs to the end of the hunk
 
 
 def heredoc_delimiter(word: str) -> str:
-    """Bash quote removal on a heredoc word: `'EOF'`, `"EOF"`, `\\EOF`, `E"OF"` and ANSI-C `$'EOF'` all end at EOF; a
-    `$` inside quotes is kept (`'EOF$'` ends at `EOF$`) and ANSI-C escapes are decoded (`$'EOF\\\\'` ends at `EOF\\`).
-    A delimiter no line can equal (one holding a newline) keeps the body literal to the end of the hunk: a false
-    positive at worst, never a missed password."""
+    """Bash quote removal on a heredoc word: `'EOF'`, `"EOF"`, `\\EOF`, `E"OF"` and ANSI-C `$'EOF'` all end at EOF, and
+    a `$` inside quotes is kept (`'EOF$'` ends at `EOF$`). An ANSI-C word with escapes (`$'EOF\\\\'`, `$'E\\xc3\\xa9'`)
+    is not decoded: its delimiter is one no line can equal, so the body stays literal to the end of the hunk. That is
+    a false positive at worst on unusual shell, never a password let through by a mis-decoded delimiter."""
     out, quote, i = [], "", 0
     while i < len(word):
         ch = word[i]
         if quote == "ansi":
             if ch == "'":
                 quote = ""
-            elif ch == "\\" and i + 1 < len(word):
-                numeric = ANSI_C_NUMERIC_RE.match(word, i + 1)
-                if word[i + 1] in ANSI_C_ESCAPES:
-                    out.append(ANSI_C_ESCAPES[word[i + 1]])
-                    i += 1
-                elif numeric:
-                    out.append(chr(int(numeric.group(1), 16) if numeric.group(1) else int(numeric.group(2), 8)))
-                    i = numeric.end() - 1
-                else:
-                    out.append(ch)
+            elif ch == "\\":
+                return UNMATCHABLE_DELIMITER
             else:
                 out.append(ch)
         elif quote:
