@@ -2252,6 +2252,23 @@ class HardeningTests(unittest.TestCase):
                      "https://www.google.com/search?q=python&key=overview"):
             self.assertEqual(r.scan_for_secrets(diff_adding("client.js", line)), [], line)
 
+    def test_shell_hashes_powershell_sigils_and_quoted_source_urls(self):
+        pw = "R7m2#v9Qx2P8Ws5Cu"
+        for name, line in (("deploy.sh", "export DATABASE_" + "PASSWORD=" + pw), (".env", "DATABASE_" + "PASSWORD=" + pw)):
+            self.assertTrue(r.scan_for_secrets(diff_adding(name, line)), line)
+        self.assertEqual(r.scan_for_secrets(diff_adding(".env", "DATABASE_" + "PASSWORD=${DB_PW} # set in CI")), [])
+        flat = "R7m2v9Qx2P8Ws5Cu"
+        for line in ("$DATABASE_" + "PASSWORD = '" + flat + "'", "$database_" + "password = '" + flat + "';"):
+            self.assertTrue(r.scan_for_secrets(diff_adding("setup.ps1", line)), line)
+        for line in ("$DATABASE_" + "PASSWORD = $env:DATABASE_PASSWORD", "${DATABASE_" + "PASSWORD:-}",
+                     "$API_" + "KEY = ${env:API_KEY}", "$api_" + "token = $script:ApiToken"):
+            self.assertEqual(r.scan_for_secrets(diff_adding("setup.ps1", line)), [], line)
+        src = "response = requests.get('https://api.example.com/export?access_token=YOUR_ACCESS_TOKEN').json()"
+        self.assertEqual(r.scan_for_secrets(diff_adding("docs/hooks.md", src)), [])
+        self.assertEqual(r.scan_for_secrets("", texts=[("PR description", src)]), [])
+        real = "requests.get('https://api.x.io/export?access" + "_token=Q9v7Lm2Rk8Zt4Yx6Np3Ws5Cu').json()"
+        self.assertTrue(r.scan_for_secrets(diff_adding("docs/hooks.md", real)))
+
     def test_the_docs_example_uses_python3(self):
         self.assertIn("python3 .github/review/review.py", r.__doc__)
 

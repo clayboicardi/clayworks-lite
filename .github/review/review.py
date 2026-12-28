@@ -953,12 +953,18 @@ RESOURCE_REF_RE = re.compile(
     r"|projects/[^/\s]+/secrets/|vault:|ssm:|secretsmanager:)\S*")
 
 
+# a PowerShell scoped variable or environment lookup: $env:DATABASE_PASSWORD, $script:Token, ${env:API_KEY}
+POWERSHELL_REF_RE = re.compile(r"\$(?:\{(?:env|script|global|local|using|private):[A-Za-z_]\w*\}"
+                               r"|(?:env|script|global|local|using|private):[A-Za-z_]\w*)", re.I)
+
+
 def exempt_value(value: str, quote: str, code: bool = False) -> bool:
     """Not a credential: a reference, a pure placeholder, a clean URL/path, or (UNQUOTED and in an EXPRESSION file only:
     source or Terraform) a CONSTANT_NAME or member path. A quoted value is a string literal, and a bare right-hand side
     in a `.env`, shell, YAML or INI file is a literal too, so `NAME_KEY=CORRECT_HORSE_BATTERY_STAPLE` and
     `NAME_KEY=correct.horse.battery.staple` there are candidates."""
     return (is_reference(value, quote) or placeholder_only(value) or non_secret_literal(value)
+            or bool(POWERSHELL_REF_RE.fullmatch(value))
             or (bool(RESOURCE_REF_RE.fullmatch(value)) and not embedded_credential(value))
             or (code and not quote and bool(SCREAMING_RE.fullmatch(value) or member_path_like(value))))
 
@@ -1144,6 +1150,11 @@ def cut_query_value(value: str) -> str:
     return value
 
 
+# a value that a single-quoted source literal closes: an apostrophe followed by source punctuation or nothing, so
+# `YOUR_TOKEN').json()` may be judged as `YOUR_TOKEN` for the exemption (never for detection: R7m2'v9Qx2 stays whole)
+APOSTROPHE_END_RE = re.compile(r"([^']*)'(?:[)\]},;+.:]|$)")
+
+
 def explicit_reference(value: str) -> bool:
     """A lookup or documentation placeholder, never a literal: `${X}`, `{settings['X']}`, `${cfg.x}`, `YOUR_TOKEN`."""
     return bool(is_reference(value, '"') or placeholder_only(value) or is_fstring_reference(value)
@@ -1181,7 +1192,9 @@ class UrlQueryCredential:
             for m in CREDENTIAL_PARAM_RE.finditer(line, first):
                 value = cut_query_value(m.group("v"))
                 # trimming only helps recognise a reference; detection judges the value with its own punctuation
-                if explicit_reference(value) or explicit_reference(trim_query_value(value)):
+                quoted = APOSTROPHE_END_RE.match(value)  # `...=YOUR_TOKEN').json()`: the literal ended there
+                if any(explicit_reference(v) or explicit_reference(trim_query_value(v))
+                       for v in (value, quoted.group(1) if quoted else value)):
                     continue
                 if len(value) >= 8 and embedded_credential(line[m.start():m.start("v")] + value, fstring=True):
                     return m
@@ -1448,8 +1461,8 @@ class EnvAssignment:
     [A-Za-z0-9_-+/] containing a digit). `exempt_value` decides what is never a credential. The name is matched as one
     identifier run (a lookbehind starts one match per identifier) and its tail checked in code, and values are read up
     to 512 characters, so work stays linear on hostile input such as `A_KEY=A_KEY=...`."""
-    RUN = re.compile(r"(?<![A-Za-z0-9_\-$])(?<!\$\{)([A-Z][A-Z0-9_]*)['\"]?\s*(?:=|:(?=[\s'\"]))\s*")  # NAME=v  NAME: v  "NAME": v
-    LOWER_RUN = re.compile(r"(?<![A-Za-z0-9_.\-$?&#])([A-Za-z][A-Za-z0-9_.\-]*)['\"]?\s*(?:=|:(?=[\s'\"]))\s*")  # password: v  db.pwd=v
+    RUN = re.compile(r"(?<![A-Za-z0-9_\-])(?<!\$\{)([A-Z][A-Z0-9_]*)['\"]?\s*(?:=|:(?=[\s'\"]))\s*")  # NAME=v  NAME: v  "NAME": v
+    LOWER_RUN = re.compile(r"(?<![A-Za-z0-9_.\-?&#])(?<!\$\{)([A-Za-z][A-Za-z0-9_.\-]*)['\"]?\s*(?:=|:(?=[\s'\"]))\s*")  # password: v  db.pwd=v
     DOCKER_ENV = re.compile(r"(?<![A-Za-z0-9_\-])(?i:ENV)[ \t]+([A-Z][A-Z0-9_]*)[ \t]+")  # ENV NAME value
     ANNOTATION = re.compile(ANNOTATION_SRC)
     BLOCK_SCALAR = re.compile(BLOCK_INDICATOR)
@@ -1463,7 +1476,7 @@ class EnvAssignment:
     # source files a quote can open one string and close another, so the quoted-assignment rule covers them instead.
     QUOTED_SPACED = re.compile(r"(?P<q>[\"'])(?P<v>[^\s\"'\\]+(?:[ \t][^\s\"'\\]+){1,15})(?P=q)")
     SPACED_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-+/=.!@#%^&*~]*")
-    UNQUOTED = re.compile(r"[^\s'\"#;]{0,512}")
+    UNQUOTED = re.compile(r"[^\s'\";]{0,512}")  # `#` mid-value is data: PASSWORD=R7m2#v9Qx2 (bash, dotenv)
     SLASHY = re.compile(r"/([^\s/]{12,})/|\$/(\S{12,}?)/\$")  # Groovy slashy / dollar-slashy string literals
     STRICT = re.compile(r"(?=[A-Za-z0-9_\-+/]*[0-9])[A-Za-z0-9_\-+/]{16,}")
 
