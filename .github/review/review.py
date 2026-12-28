@@ -803,6 +803,9 @@ REF_TOKEN_RE = re.compile(
     r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-+=?]([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)|\$\(([A-Za-z0-9_\-./]*)\)"
     r"|\{\{[A-Za-z0-9_.\-]*\}\}|<[^<>]+>")
 REF_SEPARATORS_RE = re.compile(r"[\-_.:/@]*")
+# letters and digits interleaved at least twice, in mixed case (R7m2v9Qx2, Str0ngPassw0rd2026): no variable is named so;
+# DB_PASSWORD, API_KEY_V2, S3_BUCKET, md5sum, base64Encoded are not
+SECRET_SHAPED_NAME_RE = re.compile(r"(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z])(?:[A-Za-z]+\d+){2,}[A-Za-z]")
 ANGLE_RE = re.compile(r"<[^<>]+>")
 URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/@\s]+(?:/\S*)?")  # no user:password@ part
 PATH_RE = re.compile(r"(?:\.{1,2}/|~/|/)?(?:[a-z0-9._\-]+/)+[a-z0-9._\-]*\.[a-z0-9]{1,6}")  # lowercase dirs + extension
@@ -923,6 +926,8 @@ def is_reference(value: str, quote: str) -> bool:
     pos, found = 0, False
     for m in REF_TOKEN_RE.finditer(value):
         fallback, command = m.group(2), m.group(4)
+        if SECRET_SHAPED_NAME_RE.search(m.group(1) or m.group(3) or ""):
+            return False  # `$R7m2v9Qx2P8Ws5Cu`: a password that starts with `$`, not a variable anyone names
         if fallback and not (placeholder_only(fallback) or is_reference(fallback, quote)):
             return False
         if command is not None and not (placeholder_only(command) or re.fullmatch(r"[a-z][a-z0-9_\-]*", command)):
@@ -964,7 +969,7 @@ IN_POWERSHELL = contextvars.ContextVar("in_powershell", default=False)  # set by
 PS_ASSIGNMENT = contextvars.ContextVar("ps_assignment", default=False)  # the name being judged carries a `$` sigil
 LITERAL_BODY = contextvars.ContextVar("literal_body", default=False)  # inside a quoted heredoc or @'...'@ here-string
 # a quoted heredoc opener (`<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-'EOF'`): its body never expands; an unquoted one does
-HEREDOC_QUOTED_RE = re.compile(r"<<-?[ \t]*(?:'([A-Za-z_]\w*)'|\"([A-Za-z_]\w*)\"|\\([A-Za-z_]\w*))")
+HEREDOC_WORD_RE = re.compile(r"""<<-?[ \t]*((?:[^\s'"\\<>|;&()]|'[^'\n]*'|"[^"\n]*"|\\.)+)""")
 # right before a name: `$` or a scoped `$script:` / `$global:` / `$local:` / `$private:` / `$using:` prefix
 PS_SIGIL_RE = re.compile(r"\$(?:(?:script|global|local|private|using):)?$", re.I)
 PS_HERE_START_RE = re.compile(r"@['\"]\s*$")  # a here-string opens at the end of a line
@@ -1790,19 +1795,43 @@ class MultiLine:
         return extra
 
 
-def live_shell_prefix(prefix: str) -> bool:
+def live_shell_prefix(prefix: str, shell: bool = True) -> bool:
     """Whether shell text up to a `<<` leaves it live: no comment has started (`#` at the start or after whitespace)
-    and no quote or backtick is open, so `# use cat <<'EOF'` or `echo "cat <<'EOF'"` opens no heredoc."""
-    quote = ""
-    for i, ch in enumerate(prefix):
-        if quote:
-            if ch == quote and (quote == "'" or prefix[i - 1] != "\\"):
-                quote = ""
-        elif ch in "'\"`":
-            quote = ch
+    and no quote is open in the innermost command, so `# use cat <<'EOF'` or `echo "cat <<'EOF'"` opens no heredoc
+    while `config="$(cat <<'EOF'` does. A backtick is a command substitution in a shell file and a code span (text)
+    in Markdown."""
+    frames = [["cmd", ""]]  # each nested command (`$(` or a shell backtick) with its own open quote
+    i = 0
+    while i < len(prefix):
+        ch = prefix[i]
+        kind, q = frames[-1]
+        if q == "'" or q == "span":
+            if ch == ("'" if q == "'" else "`"):
+                frames[-1][1] = ""
+        elif q == '"':
+            if ch == '"' and prefix[i - 1] != "\\":
+                frames[-1][1] = ""
+            elif prefix.startswith("$(", i):
+                frames.append(["sub", ""])
+                i += 1
+        elif prefix.startswith("$(", i):
+            frames.append(["sub", ""])
+            i += 1
+        elif ch == ")" and kind == "sub":
+            frames.pop()
+        elif ch == "`":
+            if not shell:
+                frames[-1][1] = "span"
+            elif kind == "tick":
+                frames.pop()
+            else:
+                frames.append(["tick", ""])
+        elif ch in "'\"":
+            frames[-1][1] = ch
         elif ch == "#" and (i == 0 or prefix[i - 1].isspace()):
             return False
-    return not quote
+        i += 1
+    return frames[-1][1] == ""
 
 
 def secret_name(text: str, code: bool = False, path: str = "", literal: bool = False) -> str | None:
@@ -1974,9 +2003,12 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
                 elif POWERSHELL_FILE_RE.search(side_path[side]) and PS_HERE_START_RE.search(content):
                     ps_here[side] = ("ps", content.rstrip().endswith("@'"), "")
                 elif not is_code[side]:  # shell, Markdown, config: `cout << 'x'` in source is no heredoc
-                    opener = HEREDOC_QUOTED_RE.search(content)
-                    if opener and live_shell_prefix(content[:opener.start()]):
-                        ps_here[side] = ("sh", True, next(filter(None, opener.groups())))
+                    for opener in HEREDOC_WORD_RE.finditer(content):
+                        word = opener.group(1)
+                        if any(q in word for q in "'\"\\") and live_shell_prefix(content[:opener.start()],
+                                                                               shell=not side_path[side].endswith(".md")):
+                            ps_here[side] = ("sh", True, re.sub(r"""['"]|\\(?=.)""", "", word))  # quoting doesn't expand
+                            break
             removed = line.startswith("-")
             finding = (f"{where} (removed line)", None, name) if removed else (where, new_ln, name)
             if name == PEM_BODY_NAME:

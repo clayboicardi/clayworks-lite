@@ -2322,11 +2322,28 @@ class HardeningTests(unittest.TestCase):
             lines = [opener, var_shaped, "EOF"]
             self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *lines)), opener)
             self.assertTrue(r.scan_for_secrets(diff_adding("docs/setup.md", *lines)), opener)
-        self.assertEqual(r.scan_for_secrets(diff_adding("install.sh", "cat > .env <<EOF", var_shaped, "EOF")), [])  # expands
+        expanding = ["cat > .env <<EOF", "DATABASE_" + "PASSWORD=$DB_PASSWORD_PROD", "EOF"]
+        self.assertEqual(r.scan_for_secrets(diff_adding("install.sh", *expanding)), [])  # an unquoted heredoc expands
         after = ["cat > .env <<'EOF'", "x=1", "EOF", "DATABASE_" + "PASSWORD=$DB_PASSWORD"]
         ref = 'export DATABASE_' + 'PASSWORD="$DATABASE_PASSWORD"'
-        for example in ("# Use cat <<'EOF' when writing literal templates.", 'echo "cat <<\'EOF\'"', "See `cat <<'EOF'` in the docs."):
+        for example in ("# Use cat <<'EOF' when writing literal templates.", 'echo "cat <<\'EOF\'"'):
             self.assertEqual(r.scan_for_secrets(diff_adding("install.sh", example, ref)), [], example)
+        self.assertEqual(r.scan_for_secrets(diff_adding("docs/setup.md", "See `cat <<'EOF'` in the docs.", ref)), [])  # a code span
+        for opener in ("cat > .env <<'ENV-VARS'", 'cat > .env <<E"OF"'):
+            word = "ENV-VARS" if "ENV" in opener else "EOF"
+            plain = "DATABASE_" + "PASSWORD=$correct" + "horsebattery"  # not secret-shaped: the heredoc state decides
+            self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", opener, plain, word)), opener)
+        strong = "DATABASE_" + "PASSWORD=$Str0ngPassw0rd" + "2026"
+        sub = ['config="$(cat <<\'EOF\'', strong, "EOF", ')"']
+        self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *sub)))
+        sub_plain = ['config="$(cat <<\'EOF\'', "DATABASE_" + "PASSWORD=$correct" + "horsebattery", "EOF", ')"']
+        self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *sub_plain)))  # the substitution is live
+        self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", "x=`cat <<'EOF'", sub_plain[1], "EOF", "`")))
+        # the backstop: a secret-shaped "variable" is never a reference, whatever surrounds it
+        for line in ("export DATABASE_" + "PASSWORD=" + var_shaped.split("=", 1)[1], "DATABASE_" + "PASSWORD=${R7m2v9Qx2" + "P8Ws5Cu}"):
+            self.assertTrue(r.scan_for_secrets(diff_adding("deploy.sh", line)), line)
+        for name in ("DB_PASSWORD", "API_KEY_V2", "S3_BUCKET_TOKEN", "md5sum_secret", "base64EncodedKey", "OAuth2Token"):
+            self.assertEqual(r.scan_for_secrets(diff_adding("deploy.sh", "DATABASE_" + "PASSWORD=$" + name)), [], name)
         live = ["x=1; cat > .env <<'EOF' # templated", var_shaped, "EOF"]
         self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *live)))  # a comment after the opener doesn't matter
         self.assertEqual(r.scan_for_secrets(diff_adding("install.sh", *after)), [])  # after the delimiter: a reference again
