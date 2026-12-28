@@ -918,7 +918,7 @@ def is_reference(value: str, quote: str) -> bool:
 
     A literal fallback or literal text is never exempted: `${KEY:-Zx9...}` and `${PREFIX}-Zx9...` are scanned as
     values. Inside single quotes nothing expands, so only `<placeholder>` is a reference there."""
-    if quote == "'":
+    if quote == "'" or LITERAL_BODY.get():  # single quotes, a quoted heredoc or @'...'@: nothing expands
         return bool(ANGLE_RE.fullmatch(value))
     pos, found = 0, False
     for m in REF_TOKEN_RE.finditer(value):
@@ -962,6 +962,9 @@ POWERSHELL_REF_RE = re.compile(r"\$(?:\{(?:env|script|global|local|using|private
 POWERSHELL_FILE_RE = re.compile(r"\.ps(?:m|d)?1$", re.I)
 IN_POWERSHELL = contextvars.ContextVar("in_powershell", default=False)  # set by secret_name for a .ps1/.psm1/.psd1 line
 PS_ASSIGNMENT = contextvars.ContextVar("ps_assignment", default=False)  # the name being judged carries a `$` sigil
+LITERAL_BODY = contextvars.ContextVar("literal_body", default=False)  # inside a quoted heredoc or @'...'@ here-string
+# a quoted heredoc opener (`<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-'EOF'`): its body never expands; an unquoted one does
+HEREDOC_QUOTED_RE = re.compile(r"<<-?[ \t]*(?:'([A-Za-z_]\w*)'|\"([A-Za-z_]\w*)\"|\\([A-Za-z_]\w*))")
 # right before a name: `$` or a scoped `$script:` / `$global:` / `$local:` / `$private:` / `$using:` prefix
 PS_SIGIL_RE = re.compile(r"\$(?:(?:script|global|local|private|using):)?$", re.I)
 PS_HERE_START_RE = re.compile(r"@['\"]\s*$")  # a here-string opens at the end of a line
@@ -976,7 +979,7 @@ def exempt_value(value: str, quote: str, code: bool = False) -> bool:
     in a `.env`, shell, YAML or INI file is a literal too, so `NAME_KEY=CORRECT_HORSE_BATTERY_STAPLE` and
     `NAME_KEY=correct.horse.battery.staple` there are candidates."""
     return (is_reference(value, quote) or placeholder_only(value) or non_secret_literal(value)
-            or (quote != "'" and bool(POWERSHELL_REF_RE.fullmatch(value)))  # single quotes never expand
+            or (quote != "'" and not LITERAL_BODY.get() and bool(POWERSHELL_REF_RE.fullmatch(value)))  # nor literal bodies
             # a member lookup evaluates only in PowerShell: `$My.WinterPassword2026` in YAML or bash is literal text
             # only a real `$NAME = $x.Member` statement: `NAME=$x.Member` in a here-string is text written to a file
             or (not quote and IN_POWERSHELL.get() and PS_ASSIGNMENT.get() and bool(POWERSHELL_MEMBER_RE.fullmatch(value)))
@@ -1787,24 +1790,27 @@ class MultiLine:
         return extra
 
 
-def secret_name(text: str, code: bool = False, path: str = "") -> str | None:
+def secret_name(text: str, code: bool = False, path: str = "", literal: bool = False) -> str | None:
     """Name of the first credential pattern found in `text`, or None. `code=True`: a source-file line. `path`, when
     given, lets language-specific rules apply (PowerShell member lookups)."""
     token = IN_POWERSHELL.set(bool(POWERSHELL_FILE_RE.search(path)))
+    body = LITERAL_BODY.set(literal)
     try:
         for name, pattern in SECRET_PATTERNS:
             if (pattern.search(text, code) if pattern is ENV_ASSIGNMENT else pattern.search(text)):
                 return name
         return None
     finally:
+        LITERAL_BODY.reset(body)
         IN_POWERSHELL.reset(token)
 
 
-def file_secret(path: str, text: str, code: bool | None = None, lang: str | None = None) -> str | None:
+def file_secret(path: str, text: str, code: bool | None = None, lang: str | None = None,
+                literal: bool = False) -> str | None:
     """Credential name for a line of `path`. Content lines are judged by the file type; diff header and hunk header
     lines pass code=False (a path in a header is literal text, not an expression)."""
     name = secret_name(text, code=bool(CODE_FILE_RE.search(path)) if code is None else code,
-                       path=(path if lang is None else lang) if code is None else "")
+                       path=(path if lang is None else lang) if code is None else "", literal=literal)
     if not name and KEY_FILE_RE.search(path) and BASE64_LINE_RE.fullmatch(text.strip()):
         name = "Key material in a key file"
     if not name and code is None and pem_body_line(text):
@@ -1863,10 +1869,14 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
         # more likely a hash, and a run that ends at a visible END CERTIFICATE / END PUBLIC KEY line is public.
         public_block = {"old": False, "new": False}
         # inside a PowerShell here-string (@'...'@ or @"..."@) the lines are text, not statements: no lookup exemptions
-        ps_here = {"old": False, "new": False}
+        # and inside a quoted shell heredoc (<<'EOF' ... EOF) or @'...'@ nothing expands: references are literal text
+        ps_here: dict = {"old": None, "new": None}
 
         def lang_path(side: str) -> str:
             return "" if ps_here[side] else side_path[side]
+
+        def literal_body(side: str) -> bool:
+            return bool(ps_here[side] and ps_here[side][1])
 
         pem_run: dict[str, list[Finding]] = {"old": [], "new": []}
         emitted: set[int] = set()  # a context line sits in both sides' runs: report it once
@@ -1888,7 +1898,7 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
                 for side in ("old", "new"):
                     literal_run[side] = []  # fragments from different places in the file never join
                     public_block[side] = False
-                    ps_here[side] = False  # the unseen lines between hunks may have closed it
+                    ps_here[side] = None  # the unseen lines between hunks may have closed it
                     end_pem_run(side, None)
                 name = file_secret(path, line, code=False)  # the hunk header's trailing function context is sent too
                 if name:
@@ -1912,15 +1922,17 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
                     public_block[side] = True
                 elif "-----END " in content:
                     public_block[side] = False
-            name = next(filter(None, (file_secret(side_path[side], content, lang=lang_path(side)) for side in touched)), None)
+            name = next(filter(None, (file_secret(side_path[side], content, lang=lang_path(side), literal=literal_body(side))
+                                      for side in touched)), None)
             if name == PEM_BODY_NAME and all(public_block[side] for side in touched):
                 name = None
             for side in touched:  # a name on one line, its quoted value on the next (on the same side of the diff)
                 prev_content, prev_name = prev[side]
                 if not name and prev_content is not None and not prev_name:
-                    name = secret_name(prev_content + "\n" + content, code=is_code[side], path=lang_path(side))
+                    name = secret_name(prev_content + "\n" + content, code=is_code[side], path=lang_path(side),
+                                       literal=literal_body(side))
             if not name:  # a block scalar, a triple-quoted string or a backslash-continued line spanning several lines
-                name = next(filter(None, (secret_name(extra, code=is_code[side], path=lang_path(side))
+                name = next(filter(None, (secret_name(extra, code=is_code[side], path=lang_path(side), literal=literal_body(side))
                                           for side, extra in dict.fromkeys(extras))), None)
             for side in touched:  # "Bearer " / "A1b2" / "C3d4" on three or more lines: one header
                 run = literal_run[side]
@@ -1937,11 +1949,19 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
             for side in touched:
                 prev[side] = (content, name)
             for side in touched:
-                if POWERSHELL_FILE_RE.search(side_path[side]):
-                    if ps_here[side] and PS_HERE_END_RE.match(content):
-                        ps_here[side] = False
-                    elif not ps_here[side] and PS_HERE_START_RE.search(content):
-                        ps_here[side] = True
+                state = ps_here[side]
+                if state and state[0] == "ps":
+                    if PS_HERE_END_RE.match(content):
+                        ps_here[side] = None
+                elif state:  # a quoted heredoc ends at a line holding only its delimiter (`<<-` allows leading tabs)
+                    if content.strip() == state[2]:
+                        ps_here[side] = None
+                elif POWERSHELL_FILE_RE.search(side_path[side]) and PS_HERE_START_RE.search(content):
+                    ps_here[side] = ("ps", content.rstrip().endswith("@'"), "")
+                elif not is_code[side]:  # shell, Markdown, config: `cout << 'x'` in source is no heredoc
+                    opener = HEREDOC_QUOTED_RE.search(content)
+                    if opener:
+                        ps_here[side] = ("sh", True, next(filter(None, opener.groups())))
             removed = line.startswith("-")
             finding = (f"{where} (removed line)", None, name) if removed else (where, new_ln, name)
             if name == PEM_BODY_NAME:

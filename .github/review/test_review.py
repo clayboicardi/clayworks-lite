@@ -2316,6 +2316,20 @@ class HardeningTests(unittest.TestCase):
         real = "requests.get('https://api.x.io/export?access" + "_token=Q9v7Lm2Rk8Zt4Yx6Np3Ws5Cu').json()"
         self.assertTrue(r.scan_for_secrets(diff_adding("docs/hooks.md", real)))
 
+    def test_quoted_heredoc_and_literal_here_string_bodies_do_not_expand(self):
+        var_shaped = "DATABASE_" + "PASSWORD=$R7m2v9Qx2" + "P8Ws5Cu"
+        for opener in ("cat > .env <<'EOF'", 'cat > .env <<"EOF"', "cat > .env <<\\EOF", "cat > .env <<-'EOF'"):
+            lines = [opener, var_shaped, "EOF"]
+            self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", *lines)), opener)
+            self.assertTrue(r.scan_for_secrets(diff_adding("docs/setup.md", *lines)), opener)
+        self.assertEqual(r.scan_for_secrets(diff_adding("install.sh", "cat > .env <<EOF", var_shaped, "EOF")), [])  # expands
+        after = ["cat > .env <<'EOF'", "x=1", "EOF", "DATABASE_" + "PASSWORD=$DB_PASSWORD"]
+        self.assertEqual(r.scan_for_secrets(diff_adding("install.sh", *after)), [])  # after the delimiter: a reference again
+        ps = ["$t = @'", "DATABASE_" + "PASSWORD=$env:DB_PASSWORD_STRONG", "'@"]
+        self.assertTrue(r.scan_for_secrets(diff_adding("setup.ps1", *ps)))  # @'...'@ keeps $env:... as text
+        cpp = ["std::cout << 'x';", 'const char* DATABASE_' + 'PASSWORD = "${DATABASE_PASSWORD}";']
+        self.assertEqual(r.scan_for_secrets(diff_adding("app.cpp", *cpp)), [])  # `<< 'x'` in source is no heredoc
+
     def test_the_docs_example_uses_python3(self):
         self.assertIn("python3 .github/review/review.py", r.__doc__)
 
