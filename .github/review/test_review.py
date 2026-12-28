@@ -6,6 +6,11 @@ CI:   .github/workflows/review-tests.yml runs this on PRs that touch .github/rev
 """
 
 import json
+import re
+import tempfile
+import subprocess
+import pathlib
+import os
 import sys
 import types
 import unittest
@@ -76,6 +81,16 @@ class TokenBudgetTests(unittest.TestCase):
         self.assertEqual(r.lower_effort("max"), "xhigh")
         self.assertEqual(r.lower_effort("medium"), "low")
         self.assertIsNone(r.lower_effort("low"))
+        self.assertEqual(r.lower_effort("max", "claude-sonnet-4-6"), "high")  # 4.6 takes max but not xhigh
+        self.assertEqual(r.lower_effort("max", "claude-opus-4-7"), "xhigh")
+        self.assertEqual(r.lower_effort("max", r.CONFIG["models"]["opus"]["id"]), "xhigh")
+
+    def test_the_automatic_retry_never_sends_xhigh_to_a_4_6_model(self):
+        attempts = [{"stop_reason": "max_tokens", "text": "", "output_tokens": 32000},
+                    {"stop_reason": "end_turn", "text": "**Verdict:** fine", "output_tokens": 1000}]
+        rc, calls, kw = run_with_fakes("/review model=claude-sonnet-4-6 effort=max", changed_files=1, attempts=attempts)
+        self.assertEqual(rc, 0)
+        self.assertEqual([k["output_config"]["effort"] for k in kw], ["max", "high"])
 
     def test_explicit_max_tokens_wins_and_is_capped(self):
         small, _ = r.parse_comment("/review effort=max max_tokens=5000")
@@ -202,12 +217,15 @@ class SecretScanTests(unittest.TestCase):
             findings = r.scan_for_secrets(diff_adding(".env", value + suffix))
             self.assertEqual(findings, [(".env", 2, "Env-style credential")], repr(suffix))
 
-    def test_key_material_without_a_pem_header_is_caught_only_in_key_files(self):
+    def test_key_material_without_a_pem_header_in_key_files_and_as_full_body_lines(self):
         line = "A1b2C3d4" * 8  # a 64-character base64 line, as in a PEM body
         self.assertEqual(r.scan_for_secrets(diff_adding("deploy/server.pem", line)),
                          [("deploy/server.pem", 2, "Key material in a key file")])
         self.assertEqual(r.scan_for_secrets(diff_adding("home/id_ed25519", line))[0][2], "Key material in a key file")
-        self.assertEqual(r.scan_for_secrets(diff_adding("src/app.py", line)), [])  # same text elsewhere is not flagged
+        # elsewhere two consecutive full PEM body lines are key material (the BEGIN line can be outside the hunk);
+        # one alone is more likely a hash
+        self.assertEqual(r.scan_for_secrets(diff_adding("src/app.py", line, line[::-1]))[0][2], r.PEM_BODY_NAME)
+        self.assertEqual(r.scan_for_secrets(diff_adding("src/app.py", line)), [])
 
     def test_the_review_comment_note_is_scanned_too(self):
         rc, calls, kw = run_with_fakes("/review model=haiku see " + fake_secret("github"), changed_files=1)
@@ -1527,6 +1545,676 @@ class DiffTests(unittest.TestCase):
         self.assertEqual(len(r.split_diff(DIFF + LOCK)), 2)
 
 
+class HardeningTests(unittest.TestCase):
+    """Findings from the 2026-10 rollout reviews (the whole bot, reviewed fresh in seven repositories)."""
+
+    def test_full_model_ids_need_adaptive_thinking(self):
+        for model in ("claude-opus-4-5", "claude-haiku-4-5-20251001", "claude-sonnet-4-5-20250929", "claude-3-7-sonnet",
+                      "claude-foo"):
+            with self.assertRaises(r.UsageError, msg=model):
+                r.parse_comment(f"/review model={model}")
+        for model in ("claude-sonnet-4-6", "claude-opus-4-7", "claude-sonnet-5", "claude-opus-5-5", "claude-mythos-5-1"):
+            self.assertEqual(r.parse_comment(f"/review model={model}")[0]["model_id"], model)
+        with self.assertRaises(r.UsageError):
+            r.parse_comment("/review model=claude-sonnet-4-6 effort=xhigh")  # xhigh arrived with 4.7
+        self.assertEqual(r.parse_comment("/review model=claude-opus-4-7 effort=xhigh")[0]["effort"], "xhigh")
+        self.assertEqual(r.parse_comment("/review model=claude-sonnet-4-6 effort=max")[0]["effort"], "max")
+
+    def test_an_embedded_b_slash_in_an_unquoted_path_is_kept(self):
+        name = "src b/dist/critical.py"
+        section = (f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-x = 1\n+x = 2\n")
+        self.assertEqual(r.split_diff(section)[0][0], name)
+        kept, skipped = r.build_diff(section)
+        self.assertEqual(skipped, [])  # `dist/*` must not match the misread tail `dist/critical.py`
+        self.assertIn("+x = 2", kept)
+        # header alone, no other line: the symmetric split still reads one path
+        self.assertEqual(r.header_paths(f"diff --git a/{name} b/{name}"), (name, name))
+
+    def test_an_ambiguous_rename_header_defers_to_the_rename_lines(self):
+        section = ("diff --git a/x b/y b/x b/y\nsimilarity index 90%\nrename from x\nrename to y b/x b/y\n"
+                   "--- a/x\n+++ b/y b/x b/y\n@@ -1 +1 @@\n-a\n+b\n")
+        self.assertEqual(r.section_paths(section), ("x", "y b/x b/y"))
+        self.assertEqual(r.split_diff(section)[0][0], "y b/x b/y")
+
+    def test_a_section_whose_paths_cannot_be_read_is_withheld(self):
+        section = "diff --git a/p b/q b/r\nold mode 100644\nnew mode 100755\n"
+        self.assertIsNone(r.section_paths(section))
+        self.assertTrue(r.is_private(section))
+        kept, skipped = r.build_diff(section)
+        self.assertEqual((kept, skipped), ("", [r.PRIVATE_LABEL]))
+
+    def test_quoted_and_unquoted_headers_and_rebuilt_quoting_round_trip(self):
+        self.assertEqual(r.header_paths('diff --git "a/caf\\303\\251 x.py" "b/caf\\303\\251 x.py"'),
+                         ("café x.py", "café x.py"))
+        self.assertEqual(r.header_paths("diff --git a/plain dir/file.py b/plain dir/file.py"),
+                         ("plain dir/file.py", "plain dir/file.py"))
+        for path in ("café/server.pem", 'my "q" file\t.txt', "back\\slash", "a b/c b/d"):
+            self.assertEqual(r.unquote_git(r.quote_git("b/" + path)), "b/" + path, path)
+
+    def test_private_paths_and_gitignored_files_are_withheld_by_name(self):
+        added = ("diff --git a/personal/notes.md b/personal/notes.md\nnew file mode 100644\n--- /dev/null\n"
+                 "+++ b/personal/notes.md\n@@ -0,0 +1 @@\n+private words\n")
+        moved = ("diff --git a/personal/x.txt b/public/x.txt\nsimilarity index 100%\nrename from personal/x.txt\n"
+                 "rename to public/x.txt\n")
+        quoted = ('diff --git "a/caf\\303\\251.md" "b/caf\\303\\251.md"\n--- "a/caf\\303\\251.md"\n'
+                  '+++ "b/caf\\303\\251.md"\n@@ -1 +1 @@\n-a\n+b\n')  # the header spells the name in octal
+        with mock.patch.dict(r.CONFIG, {"private_paths": ["caf\u00e9.md"]}):
+            self.assertTrue(r.is_private(quoted))
+        with mock.patch.dict(r.CONFIG, {"private_paths": ["personal/*"]}):
+            kept, skipped = r.build_diff(added + moved + DIFF)
+        self.assertEqual(skipped, [r.PRIVATE_LABEL, r.PRIVATE_LABEL])  # a rename out of personal/ counts too
+        self.assertNotIn("personal", kept)
+        self.assertNotIn("private words", kept)
+        lookalike = ("diff --git a/src/notpersonal/x.ts b/src/notpersonal/x.ts\n--- a/src/notpersonal/x.ts\n"
+                     "+++ b/src/notpersonal/x.ts\n@@ -1 +1 @@\n-a\n+b\n")
+        with mock.patch.dict(r.CONFIG, {"private_paths": ["personal/*"]}):
+            self.assertFalse(r.is_private(lookalike))  # a pattern matches a path, not any header text holding it
+        self.assertIn("+TWO", kept)
+        env = ("diff --git a/.env b/.env\nnew file mode 100644\n--- /dev/null\n+++ b/.env\n@@ -0,0 +1 @@\n+X=1\n")
+        kept, skipped = r.build_diff(env + DIFF, {".env"})
+        self.assertEqual(skipped, [r.PRIVATE_LABEL])
+
+    def test_gitignored_means_ignored_and_untracked_on_the_default_branch(self):
+        def edit(path):
+            return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n"
+
+        with tempfile.TemporaryDirectory() as root:  # its own repository and .gitignore, not this one's
+            git = ["git", "-c", "user.email=t@example.com", "-c", "user.name=t"]
+            subprocess.run([*git, "init", "-q", root], check=True)
+            pathlib.Path(root, ".gitignore").write_text(".env\nlogs/\n*.key\n", encoding="utf-8")
+            pathlib.Path(root, "server.key").write_text("tracked\n", encoding="utf-8")
+            subprocess.run([*git, "-C", root, "add", ".gitignore"], check=True)
+            subprocess.run([*git, "-C", root, "add", "-f", "server.key"], check=True)  # tracked (indexed) although ignored
+            with mock.patch.object(r, "REPO_ROOT", pathlib.Path(root)):
+                ignored = r.ignored_paths(edit(".env") + edit("logs/a b.txt") + edit("server.key") + edit("src/a.py"))
+                self.assertEqual(ignored, {".env", "logs/a b.txt"})  # the long-tracked server.key is reviewed
+                with mock.patch.dict(r.CONFIG, {"withhold_gitignored": False}):
+                    self.assertEqual(r.ignored_paths(edit(".env")), set())
+
+    def test_a_renamed_files_removed_lines_are_judged_by_its_old_path(self):
+        value = "correct-horse-" + "battery-staple"
+        section = ("diff --git a/.env b/config.py\nsimilarity index 50%\nrename from .env\nrename to config.py\n"
+                   "--- a/.env\n+++ b/config.py\n@@ -1,1 +1,1 @@\n-API_" + "KEY=" + value + "\n+API_KEY = load()\n")
+        self.assertTrue(r.scan_for_secrets(section))
+        # the same removed line in a plain config.py is an expression, not a literal
+        plain = ("diff --git a/config.py b/config.py\n--- a/config.py\n+++ b/config.py\n@@ -1,1 +1,1 @@\n"
+                 "-API_" + "KEY=" + value + "\n+API_KEY = load()\n")
+        self.assertEqual(r.scan_for_secrets(plain), [])
+
+    def test_spaced_quoted_passphrases(self):
+        words = "correct horse " + "battery staple"
+        for path, line in ((".env", "DATABASE_" + 'PASSWORD="' + words + '"'),
+                           ("config.yml", "db_" + "password: '" + words + "'"),
+                           ("c.py", "db_" + 'password = "' + words + '"'),
+                           ("c.py", "DB_" + 'PASSWORD = "' + words + '"'),
+                           (".env", "DATABASE_" + 'PASSWORD="correct h0rse ' + 'b@ttery st@ple"')):  # punctuation: env rule only
+            self.assertTrue(r.scan_for_secrets(diff_adding(path, line)), (path, line))
+        for path, line in ((".env", "DATABASE_" + 'PASSWORD="enter your password here"'),
+                           (".env", "PASSWORD_" + 'PROMPT="Type the database password"'),
+                           (".env", "DB_" + 'PASSWORD_HINT="first pet then street"'),
+                           ("run.sh", "DB_" + 'PASSWORD="$(cat secret.txt) suffix"'),
+                           ("c.py", "error_" + 'token = "invalid token provided"'),
+                           ("c.py", "password_" + 'help = "must be at least twelve characters"')):
+            self.assertEqual(r.scan_for_secrets(diff_adding(path, line)), [], (path, line))
+
+    def test_authorization_header_credentials(self):
+        tok = "A1b2C3d4" * 3
+        basic = "dXNlcjpodW50ZXIy"  # base64 of user:hunter2
+        auth = "Author" + "ization"
+        for path, line in (("run.sh", f'curl -H "{auth}: Bearer {tok}" https://api.example.com'),
+                           ("c.py", f'headers = {{"{auth}": "Basic {basic}"}}'),
+                           ("c.js", f"fetch(url, {{ headers: {{ {auth}: 'token {tok}' }} }})"),
+                           ("c.py", 'AUTH = "Bear' + f'er {tok}"'),
+                           ("notes.http", f"{auth}: Bearer {tok}")):
+            self.assertTrue(r.scan_for_secrets(diff_adding(path, line)), line)
+        for path, line in (("run.sh", f'curl -H "{auth}: Bearer ${{TOKEN}}" https://api.example.com'),
+                           ("c.py", f'headers = {{"{auth}": f"Bearer {{token}}"}}'),
+                           ("c.py", f'headers = {{"{auth}": "Bearer " + token}}'),
+                           ("README.md", f"{auth}: Bearer <your-token>"),
+                           ("README.md", f"{auth}: Bearer YOUR_TOKEN_HERE"),
+                           ("c.yml", f"{auth}: Bearer ${{{{ secrets.API_TOKEN }}}}"),
+                           ("c.py", f'headers = {{"{auth}": "Basic Zm9vYmFy"}}')):  # foobar: no user:password
+            self.assertEqual(r.scan_for_secrets(diff_adding(path, line)), [], line)
+
+    def test_the_review_names_its_head_and_flags_a_push_during_the_run(self):
+        a, b = "a" * 40, "b" * 40
+        rc, calls, _ = run_with_fakes("/review model=haiku", changed_files=1, heads=[a, a, b])
+        body, _ = last_write(calls)
+        self.assertEqual(rc, 0)
+        self.assertIn("head `aaaaaaa`", body)
+        self.assertIn("moved on to `bbbbbbb`", body)
+        rc, calls, _ = run_with_fakes("/review model=haiku", changed_files=1, heads=[a, a, a])
+        self.assertNotIn("moved on", last_write(calls)[0])
+
+    def test_a_push_while_reading_the_diff_is_retried_once_then_refused(self):
+        a, b, c, d = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+        rc, calls, kw = run_with_fakes("/review model=haiku", changed_files=1, heads=[a, b, b])
+        self.assertEqual((rc, len(kw)), (0, 1))
+        self.assertIn("head `bbbbbbb`", last_write(calls)[0])
+        rc, calls, kw = run_with_fakes("/review model=haiku", changed_files=1, heads=[a, b, c, d])
+        self.assertEqual((rc, kw), (1, []))
+        self.assertIn("changed while its diff was being read", last_write(calls)[0])
+
+    def test_only_real_write_access_may_trigger_a_review_in_actions(self):
+        ci = {"GITHUB_ACTIONS": "true", "COMMENT_AUTHOR": "someone"}
+        for permission, expected in (("admin", 0), ("maintain", 0), ("write", 0), ("triage", 1), ("read", 1), (None, 1),
+                                     (("developer", "write"), 0), (("auditor", "read"), 1)):
+            rc, calls, kw = run_with_fakes("/review model=haiku", changed_files=1, env=ci, permission=permission)
+            self.assertEqual(rc, expected, permission)
+            self.assertEqual(len(kw), 1 - expected, permission)
+        rc, _, kw = run_with_fakes("/review model=haiku", changed_files=1, env={"GITHUB_ACTIONS": "true"}, permission="admin")
+        self.assertEqual((rc, kw), (1, []))  # no author: fail closed
+        rc, _, kw = run_with_fakes("/review model=haiku", changed_files=1, permission="read")
+        self.assertEqual((rc, len(kw)), (0, 1))  # a local run is your own gh login
+
+    def test_an_oversized_diff_is_rebuilt_from_per_file_patches(self):
+        pages = [[{"filename": "src/a.py", "status": "modified", "patch": "@@ -1 +1 @@\n-x = 1\n+x = 2"},
+                  {"filename": "big.bin", "status": "added"},
+                  {"filename": "new name.py", "previous_filename": "old.py", "status": "renamed",
+                   "patch": "@@ -1 +1 @@\n-y\n+z"}]]
+        err = ("gh pr diff failed: could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum "
+               "number of lines (20000)")
+        rc, calls, kw = run_with_fakes("/review model=haiku", changed_files=3, diff_error=err, file_pages=pages)
+        self.assertEqual((rc, len(kw)), (0, 1))
+        sent = kw[0]["messages"][0]["content"]
+        self.assertIn("+x = 2", sent)
+        self.assertIn("+z", sent)
+        body, _ = last_write(calls)
+        self.assertIn("rebuilt from per-file patches", body)
+        self.assertIn("1 file(s) had no patch", body)
+        rc, _, kw = run_with_fakes("/review model=haiku", changed_files=1, diff_error="gh pr diff failed: HTTP 502")
+        self.assertEqual((rc, kw), (1, []))  # any other failure is still a failure
+
+    def test_truncation_keeps_the_footer(self):
+        posted = []
+
+        def fake_gh(*a, payload=None, check=True):  # noqa: ARG001
+            if payload:
+                posted.append(payload["body"])
+            return "[]"
+
+        footer = r.FOOTER_START + "`claude-opus-5-5` · 1 in / 2 out · ~$1.234 · `req_x`</sub>"
+        with mock.patch.object(r, "gh", fake_gh):
+            r.post_review_comment("o/r", "1", MARKER, "x" * (r.COMMENT_LIMIT + 5000) + footer, collapse_previous=False)
+        self.assertTrue(posted[0].endswith(footer))
+        self.assertIn("comment truncated", posted[0])
+        self.assertLessEqual(len(posted[0]), r.COMMENT_LIMIT)
+
+    def test_a_good_review_also_clears_a_stale_usage_notice(self):
+        page = [{"id": 7, "node_id": "IC_7", "user": BOT, "body": r.USAGE_MARKER + "\nCouldn't run the review"}]
+        rc, calls, _ = run_with_fakes("/review model=haiku", changed_files=1, comments_page=page)
+        self.assertEqual(rc, 0)
+        self.assertEqual([a[a.index("-f") + 1] for a in collapse_calls(calls)], ["id=IC_7"])
+
+    def test_a_timeout_reports_completed_attempts_of_an_unpriced_model(self):
+        calls_made = []
+
+        def flaky(client, opts, effort, system, user):  # noqa: ARG001
+            calls_made.append(effort)
+            if len(calls_made) == 1:
+                usage = types.SimpleNamespace(input_tokens=10000, output_tokens=30000)
+                return types.SimpleNamespace(content=[], stop_reason="max_tokens", usage=usage), "req_1"
+            raise r.ReviewTimeout()
+
+        with mock.patch.object(r, "call_model", flaky):
+            rc, calls, _ = run_with_fakes("/review model=claude-opus-5 effort=max", changed_files=1)
+        body, _ = last_write(calls)
+        self.assertEqual(rc, 1)
+        self.assertIn("1 completed attempt(s) (10,000 in / 30,000 out tokens; no price table for `claude-opus-5`)", body)
+        self.assertIn("in-flight request", body)  # the model was called, so its in-flight tokens are billed
+
+    def test_a_stalled_gh_call_fails_instead_of_hanging(self):
+        with mock.patch.object(r.subprocess, "run", side_effect=r.subprocess.TimeoutExpired(["gh"], 1)) as run:
+            with self.assertRaises(RuntimeError) as ctx:
+                r.gh("pr", "view", "1")
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertEqual(run.call_args.kwargs["timeout"], r.GH_TIMEOUT)
+
+    def test_credentials_inside_connection_urls(self):
+        pw = "Zx9Yw8Vu7Ts6" + "Rq5Po4Nm3"
+        for path, line in ((".env", "DATABASE_" + "URL=postgres://app:" + pw + "@db.example/prod"),
+                           ("c.py", 'REDIS = "redis://:' + pw + '@cache:6379/0"'),
+                           ("docker-compose.yml", "      - BROKER=amqp://svc:" + pw + "@mq//")):
+            self.assertTrue(r.scan_for_secrets(diff_adding(path, line)), line)
+        for path, line in ((".env", "DATABASE_" + "URL=postgres://app:${DB_PASSWORD}@db/prod"),
+                           ("c.py", 'url = f"postgres://{user}:{pw}@db/prod"'),
+                           ("c.py", 'url = "postgres://%s:%s@db/prod" % (user, pw)'),
+                           ("README.md", "postgres://user:password@localhost/db"),
+                           ("README.md", "postgres://user:<password>@localhost/db"),
+                           ("c.js", "const url = `postgres://${user}:${pw}@db/prod`")):
+            self.assertEqual(r.scan_for_secrets(diff_adding(path, line)), [], line)
+
+    def test_a_pem_body_line_is_key_material_without_its_header(self):
+        body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7" + "Zx9Yw8Vu7Ts6"
+        self.assertEqual(len(body), 64)
+        body2 = body[::-1]
+        for path, lines in (("config.yml", ("    " + body, "    " + body2, "    AB12cd==")),
+                            ("settings.py", ('    "' + body + '\\n"', '    "' + body2 + '\\n"')),
+                            ("k.json", ('  "' + body + '",', '  "' + body2 + '",'))):
+            self.assertEqual(r.scan_for_secrets(diff_adding(path, *lines))[0][2], r.PEM_BODY_NAME, (path, lines))
+        self.assertEqual(r.scan_for_secrets(diff_adding("hashes.yml", "  - " + body, "  - " + body2)), [])  # list items
+        for line in (body[:63], body + "A", "ab12" * 16, "AB12" * 16):  # wrong length, or one-case hex
+            self.assertEqual(r.scan_for_secrets(diff_adding("config.yml", "    " + line)), [], line)
+        cert = ("diff --git a/ca.yml b/ca.yml\n--- a/ca.yml\n+++ b/ca.yml\n@@ -1,3 +1,3 @@\n ca: |\n"
+                "   -----BEGIN " + "CERTIFICATE-----\n+  " + body + "\n")
+        self.assertEqual(r.scan_for_secrets(cert), [])  # a public certificate body
+
+    def test_an_empty_option_value_is_a_usage_error(self):
+        for comment in ("/review max_tokens=", "/review max_tokens= 5000", "/review effort= high"):
+            with self.assertRaises(r.UsageError, msg=comment):
+                r.parse_comment(comment)
+        with self.assertRaises(r.UsageError):
+            r.parse_comment("/review bogus=")
+        self.assertEqual(r.parse_comment("/review check that the token= parsing works")[1],
+                         "check that the token= parsing works")  # once the note starts, `x=` is text
+
+    def test_the_acknowledgement_runs_outside_the_review_queue(self):
+        wf = (pathlib.Path(r.__file__).parents[1] / "workflows" / "claude-review.yml").read_text(encoding="utf-8")
+        head, review = wf.split("\n  review:\n", 1)
+        self.assertIn("Acknowledge with", head.split("\n  acknowledge:\n", 1)[1])
+        self.assertNotIn("concurrency:", head)  # no workflow-level queue in front of the 👀
+        self.assertIn("concurrency:", review)
+        self.assertNotIn("Acknowledge with", review)
+
+    def test_a_trailing_space_is_part_of_an_unquoted_path(self):
+        self.assertEqual(r.header_paths("diff --git a/trailing  b/trailing "), ("trailing ", "trailing "))
+        self.assertEqual(r.split_diff("diff --git a/trailing  b/trailing \n--- a/trailing \n+++ b/trailing \n")[0][0],
+                         "trailing ")
+
+    def test_effort_xhigh_is_checked_for_aliases_too(self):
+        models = {**r.CONFIG["models"], "old": {"id": "claude-sonnet-4-6", "input_per_mtok": 3.0, "output_per_mtok": 15.0}}
+        with mock.patch.dict(r.CONFIG, {"models": models}):
+            with self.assertRaises(r.UsageError):
+                r.parse_comment("/review model=old effort=xhigh")
+            self.assertEqual(r.parse_comment("/review model=old effort=max")[0]["effort"], "max")
+        self.assertEqual(r.parse_comment("/review model=opus effort=xhigh")[0]["effort"], "xhigh")
+
+    def test_a_pure_rename_is_not_reported_as_unreviewed(self):
+        pages = [[{"filename": "new.py", "previous_filename": "old.py", "status": "renamed", "changes": 0},
+                  {"filename": "src/a.py", "status": "modified", "patch": "@@ -1 +1 @@\n-x\n+y"}]]
+        with mock.patch.object(r, "gh", lambda *a, **k: json.dumps(pages)):
+            raw, missing = r.files_api_diff("o/r", "1")
+        self.assertEqual(missing, 0)
+        self.assertIn("rename from", raw)
+
+    def test_a_long_bearer_token_is_still_caught(self):
+        tok = ("A1b2C3d4" * 700) + ".sig"  # 5604 characters: past any fixed cap
+        line = "Author" + "ization: Bearer " + tok
+        self.assertTrue(r.scan_for_secrets(diff_adding("notes.http", line)))
+
+    def test_a_timeout_before_any_model_call_says_so(self):
+        def stall(*a, **k):  # noqa: ARG001
+            raise r.ReviewTimeout()
+
+        with mock.patch.object(r, "fetch_diff", stall):
+            rc, calls, kw = run_with_fakes("/review model=haiku", changed_files=1)
+        body, _ = last_write(calls)
+        self.assertEqual((rc, kw), (1, []))
+        self.assertIn("No request had reached the model yet", body)
+        self.assertNotIn("in-flight", body)
+
+    def test_digest_authorization_response_is_a_credential(self):
+        auth = "Author" + "ization"
+        resp = "6629fae49393a05397450978507c4ef1"
+        line = (f'{auth}: Digest username="Mufasa", realm="testrealm@host.com", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", '
+                f'uri="/dir/index.html", response="{resp}"')
+        self.assertEqual(r.scan_for_secrets(diff_adding("notes.http", line))[0][2], "Authorization header credential")
+        self.assertEqual(r.scan_for_secrets(diff_adding("notes.http", f'{auth}: Digest username="u", response="<hash>"')), [])
+        sentinel = f'{auth}: Digest username="user", realm="example", nonce="abc", uri="/", response="{"0" * 32}"'
+        self.assertEqual(r.scan_for_secrets(diff_adding("fixtures.http", sentinel)), [])
+
+    def test_a_public_block_whose_end_is_in_the_hunk_is_not_key_material(self):
+        body = "MIIDDzCCAfegAwIBAgIUa0cYJIjdWFvFWmKqNXMuSVwlXBcwDQYJKoZIhvcNAQEL"
+        cert = ("diff --git a/ca.yml b/ca.yml\n--- a/ca.yml\n+++ b/ca.yml\n@@ -10,4 +10,4 @@\n"
+                "   " + body + "\n-  " + body[::-1] + "\n+  " + body[1:] + "A\n   Zx9Yw8==\n   -----END " + "CERTIFICATE-----\n")
+        self.assertEqual(r.scan_for_secrets(cert), [])
+        key = cert.replace("-----END " + "CERTIFICATE-----", "-----END " + "PRIVATE KEY-----")
+        self.assertEqual(r.scan_for_secrets(key)[0][2], r.PEM_BODY_NAME)  # a private key's END does not exempt it
+        nothing_visible = cert.replace("   -----END " + "CERTIFICATE-----\n", "")
+        self.assertEqual(r.scan_for_secrets(nothing_visible)[0][2], r.PEM_BODY_NAME)  # known limit: nothing says public
+
+    def test_spaced_values_only_after_password_family_names(self):
+        for path, line in (("parser.py", 'token = "identifier string number"'),
+                           ("lexer.py", "TOKEN_" + 'KINDS = "keyword operator literal"'),
+                           ("c.py", 'cache_key = "users by region and day"'),
+                           (".env", "API_" + 'KEY="alpha beta gamma delta"')):
+            self.assertEqual(r.scan_for_secrets(diff_adding(path, line)), [], (path, line))
+        words = "correct horse " + "battery staple"
+        for path, line in (("c.py", "db_" + 'password = "' + words + '"'), (".env", "APP_" + 'SECRET="' + words + '"')):
+            self.assertTrue(r.scan_for_secrets(diff_adding(path, line)), (path, line))
+
+    def test_numbered_example_passwords_in_urls_are_placeholders(self):
+        for line in ("psql postgresql://user:password123@localhost/app", "redis://:changeme1@localhost:6379",
+                     "mysql://root:test1234@127.0.0.1/db"):
+            self.assertEqual(r.scan_for_secrets(diff_adding("README.md", line)), [], line)
+        self.assertTrue(r.scan_for_secrets(diff_adding("README.md", "postgresql://user:" + "hunter2xyz9@db/app")))
+        for host in ("payments-db.corp.internal/v1", "db.prod.acme.io:5432/app", "10.0.3.7/db"):
+            line = "https://service:" + "secret123456@" + host  # a weak real password on a real host
+            self.assertTrue(r.scan_for_secrets(diff_adding("c.yml", line)), line)
+        for host in ("db.example.com/app", "[::1]:5432/db", "api.test/v1", "127.0.0.1:6379"):
+            line = "https://service:" + "secret123456@" + host
+            self.assertEqual(r.scan_for_secrets(diff_adding("README.md", line)), [], line)
+
+    def test_a_path_git_cannot_answer_for_is_withheld_and_the_rest_reviewed(self):
+        def edit(path):
+            return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n"
+
+        real_run = subprocess.run
+
+        def fake_run(cmd, *a, **k):
+            if cmd[:2] == ["git", "check-ignore"] and b"linked/" in (k.get("input") or b""):
+                return types.SimpleNamespace(returncode=128, stdout=b"", stderr=b"fatal: beyond a symbolic link")
+            return real_run(cmd, *a, **k)
+
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(["git", "init", "-q", root], check=True)
+            pathlib.Path(root, ".gitignore").write_text(".env\n", encoding="utf-8")
+            with mock.patch.object(r, "REPO_ROOT", pathlib.Path(root)), mock.patch.object(r.subprocess, "run", fake_run):
+                ignored = r.ignored_paths(edit("linked/x.py") + edit(".env") + edit("src/a.py"))
+        self.assertEqual(ignored, {"linked/x.py", ".env"})  # src/a.py is still reviewed
+
+    def test_an_unrecognized_model_id_says_so(self):
+        with self.assertRaises(r.UsageError) as ctx:
+            r.parse_comment("/review model=claude-nova-6")
+        self.assertIn("Unrecognized model ID", str(ctx.exception))
+        with self.assertRaises(r.UsageError) as ctx:
+            r.parse_comment("/review model=claude-opus-4-5")
+        self.assertIn("adaptive thinking", str(ctx.exception))
+
+    def test_common_64_character_non_secrets_are_not_key_lines(self):
+        sri = "oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC"  # a sha384 digest, base64
+        for path, line in (("index.html", f'<script src="x.js" integrity="sha384-{sri}"></script>'),
+                           ("data.json", f'  "checksum": "{sri}",'),
+                           ("lock.yml", f"    sha384: {sri}"),
+                           ("README.md", "a" * 64), ("hashes.txt", "3f" * 32)):
+            self.assertEqual(r.scan_for_secrets(diff_adding(path, line)), [], (path, line))
+
+    def test_the_workflow_keeps_the_gate_and_the_two_job_conditions_in_step(self):
+        wf = (pathlib.Path(r.__file__).parents[1] / "workflows" / "claude-review.yml").read_text(encoding="utf-8")
+        self.assertNotIn("--no-post", wf)  # the write-access gate only runs for a posting run
+        conditions = re.findall(r"\n    if: >-\n((?:      .*\n)+)", wf)
+        self.assertEqual(len(conditions), 2)
+        self.assertEqual(conditions[0], conditions[1])
+
+    def test_a_rename_with_one_unreadable_side_is_withheld(self):
+        section = "diff --git a/p b/q b/r\nrename from p\nsimilarity index 90%\n"
+        self.assertIsNone(r.section_paths(section))
+        self.assertTrue(r.is_private(section))
+
+    def test_the_repository_owner_cannot_be_locked_out(self):
+        ci = {"GITHUB_ACTIONS": "true", "COMMENT_AUTHOR": "clay", "COMMENT_ASSOCIATION": "OWNER"}
+        rc, calls, kw = run_with_fakes("/review model=haiku", changed_files=1, env=ci, permission=None)  # the API fails
+        self.assertEqual((rc, len(kw)), (0, 1))
+        self.assertFalse(any("/collaborators/" in part for c in calls for part in c[0]))  # not even asked
+        member = {**ci, "COMMENT_ASSOCIATION": "MEMBER"}
+        rc, calls, kw = run_with_fakes("/review model=haiku", changed_files=1, env=member, permission=None)
+        self.assertEqual((rc, kw), (1, []))  # anyone else still needs the API to say write
+        self.assertIn("Couldn't check the commenter's repository permission", last_write(calls)[0])  # a failed lookup says so
+        rc, calls, kw = run_with_fakes("/review model=haiku", changed_files=1, env=member, permission="read")
+        self.assertEqual((rc, kw), (1, []))
+        self.assertFalse([c for c in calls if c[0][:2] == ("api", "-X") and c[0][2] == "POST" and c[1]])  # a "no" posts nothing
+
+    def test_git_stalls_and_a_missing_git_say_so(self):
+        diff = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n+b\n"
+        for error, words in ((r.subprocess.TimeoutExpired(["git"], 1), "timed out"), (FileNotFoundError("git"), "could not run")):
+            with mock.patch.object(r.subprocess, "run", side_effect=error):
+                with self.assertRaises(RuntimeError) as ctx:
+                    r.ignored_paths(diff)
+            self.assertIn(words, str(ctx.exception))
+
+    def test_the_scan_notice_names_the_per_file_override(self):
+        self.assertIn("exclude_paths", r.secret_notice([("a.yml", 3, r.PEM_BODY_NAME)]))
+
+    def test_basic_credentials_are_judged_on_the_decoded_password(self):
+        auth = "Author" + "ization: Basic "
+        for value in ("Omh1bnRlcjI=", "dXNlcjpodW50ZXIy"):  # ":hunter2" (empty user), "user:hunter2"
+            self.assertTrue(r.scan_for_secrets(diff_adding("a.http", auth + value)), value)
+        for value in ("dXNlcjpwYXNzd29yZA==", "dXNlcjo=", "dXNlcjpjaGFuZ2VtZQ=="):  # user:password, user:, user:changeme
+            self.assertEqual(r.scan_for_secrets(diff_adding("README.md", auth + value)), [], value)
+
+    def test_a_bearer_token_split_across_adjacent_literals(self):
+        tok = "A1b2C3d4" + "E5f6G7h8"
+        auth = '"Author' + 'ization"'
+        for line in (f'headers = {{{auth}: "Bearer " "{tok}"}}', f'headers = {{{auth}: "Bearer " + "{tok}"}}'):
+            self.assertTrue(r.scan_for_secrets(diff_adding("c.py", line)), line)
+        self.assertEqual(r.scan_for_secrets(diff_adding("c.py", f'headers = {{{auth}: "Bearer " + token}}')), [])
+
+    def test_openssh_private_key_bodies_wrap_at_70(self):
+        rows = ["b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW",
+                "QyNTUxOQAAACBZx9Yw8Vu7Ts6Rq5Po4Nm3Zx9Yw8Vu7Ts6Rq5Po4Nm3QAAAJjZx9Yw8VVu"]
+        self.assertEqual([len(x) for x in rows], [70, 70])
+        self.assertEqual(r.scan_for_secrets(diff_adding("deploy.yml", *("    " + x for x in rows)))[0][2], r.PEM_BODY_NAME)
+
+    def test_pem_state_is_kept_per_diff_side(self):
+        a = "oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC"
+        b = "Zx9Yw8Vu7Ts6Rq5Po4Nm3Zx9Yw8Vu7Ts6Rq5Po4Nm3Zx9Yw8Vu7Ts6Rq5Po4Nm3A"
+        swap = ("diff --git a/checksum.b64 b/checksum.b64\n--- a/checksum.b64\n+++ b/checksum.b64\n@@ -1 +1 @@\n"
+                f"-{a}\n+{b}\n")
+        self.assertEqual(r.scan_for_secrets(swap), [])  # one line in each version, not a two-line run
+        begin = "-----BEGIN " + "CERTIFICATE-----"
+        sneaky = ("diff --git a/k.yml b/k.yml\n--- a/k.yml\n+++ b/k.yml\n@@ -1,1 +1,2 @@\n"
+                  f"-  {begin}\n+  {a}\n+  {b}\n")
+        self.assertEqual(r.scan_for_secrets(sneaky)[0][2], r.PEM_BODY_NAME)  # a removed BEGIN doesn't make added lines public
+
+    def test_conventional_local_database_credentials(self):
+        for line in ("postgresql://postgres:postgres@localhost:5432/postgres", "mongodb://admin:admin@localhost:27017/db",
+                     "mysql://root:root@127.0.0.1/test", "redis://default:redis@localhost:6379",
+                     "(see postgres://postgres:postgres@localhost)"):  # trailing punctuation is not part of the host
+            self.assertEqual(r.scan_for_secrets(diff_adding("docker-compose.yml", "      - URL=" + line)), [], line)
+        for line in ("postgresql://postgres:" + "postgres@db.prod.acme.io/app", "mysql://root:" + "Zx9Yw8Vu7Ts6@localhost/db"):
+            self.assertTrue(r.scan_for_secrets(diff_adding("docker-compose.yml", "      - URL=" + line)), line)
+
+    def test_the_review_says_how_many_files_were_withheld(self):
+        env = "diff --git a/.env b/.env\nnew file mode 100644\n--- /dev/null\n+++ b/.env\n@@ -0,0 +1 @@\n+X=1\n"
+        rc, calls, kw = run_with_fakes("/review model=haiku", changed_files=2, diff=env + DIFF, ignored={".env"})
+        body, _ = last_write(calls)
+        self.assertEqual(rc, 0)
+        self.assertIn("1 file(s) were withheld as private", body)
+        self.assertNotIn("X=1", kw[0]["messages"][0]["content"])
+        rc, calls, _ = run_with_fakes("/review model=haiku", changed_files=1)
+        self.assertNotIn("withheld as private", last_write(calls)[0])
+
+    def test_a_bearer_token_split_across_lines(self):
+        auth = '"Author' + 'ization"'
+        diff = diff_adding("c.py", f'headers = {{{auth}: "Bearer "', '                     "A1b2C3d4' + 'E5f6G7h8"}')
+        self.assertTrue(r.scan_for_secrets(diff))
+        mixed = diff_adding("c.py", f'headers = {{{auth}: "Bearer "', "                     'A1b2C3d4" + "E5f6G7h8'}")
+        self.assertTrue(r.scan_for_secrets(mixed))  # Python joins a double- and a single-quoted literal too
+
+    def test_tracked_means_tracked_on_the_prs_base_branch(self):
+        asked = []
+
+        def fake_gh(*a, **k):  # noqa: ARG001
+            asked.append(a)
+            if "repos/o/r/contents/schema.generated" in a:
+                return ""
+            raise RuntimeError("gh api failed: HTTP 404: Not Found")
+
+        def edit(path):
+            return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n"
+
+        raw = edit("schema.generated") + edit("new.generated")
+        with mock.patch.object(r, "gh", fake_gh), \
+                mock.patch.object(r, "git_run", lambda args, input=None: types.SimpleNamespace(
+                    returncode=0, stdout=b"schema.generated\0new.generated\0", stderr=b"")):
+            self.assertEqual(r.ignored_paths(raw, "o/r", "release"), {"new.generated"})
+        self.assertTrue(all("ref=release" in a for a in asked))
+
+    def test_prefixed_adjacent_literals_join(self):
+        tok = "A1b2C3d4" + "E5f6G7h8"
+        auth = 'b"Author' + 'ization"'
+        for line in (f'headers = {{{auth}: b"Bearer " b"{tok}"}}', f"headers = {{{auth}: b'Bearer ' rb'{tok}'}}"):
+            self.assertTrue(r.scan_for_secrets(diff_adding("c.py", line)), line)
+
+    def test_dot_local_is_a_real_network_not_an_example(self):
+        line = "DATABASE_" + "URL=postgresql://admin:" + "admin@payments.company.local/prod"
+        self.assertTrue(r.scan_for_secrets(diff_adding(".env", line)))
+        self.assertEqual(r.scan_for_secrets(diff_adding(".env", "DATABASE_" + "URL=postgresql://admin:admin@db.test/x")), [])
+
+    def test_the_rfc_basic_auth_example_is_not_a_credential(self):
+        auth = "Author" + "ization: Basic "
+        self.assertEqual(r.scan_for_secrets(diff_adding("README.md", auth + "QWxhZGRpbjpvcGVuIHNlc2FtZQ==")), [])
+
+    def test_more_authorization_and_provider_formats(self):
+        tok = "A1b2C3d4" + "E5f6G7h8"
+        auth = "Author" + "ization"
+        for path, line in (("c.ts", f"const headers = {{ {auth}: \"Bearer \" + `{tok}` }}"),
+                           ("a.http", f"{auth}: ApiKey YWJjMTIzOmRlZjQ1NmdoaTc4"),
+                           (".env", "AZURE_STORAGE_" + "CONNECTION_STRING=\"DefaultEndpointsProtocol=https;AccountName=prodstore;"
+                                    "AccountKey=" + "tSIcPTKy/eM2LyyB7G2GRjtj17vuwesflF5Hk8H6KxI+2EpU/qNxolaPwo1/CH21LSKdHtoQ9YGu3IinpoRC8Q=="
+                                    + ";EndpointSuffix=core.windows.net\"")):
+            self.assertTrue(r.scan_for_secrets(diff_adding(path, line)), line)
+
+    def test_public_keys_and_key_ids_are_not_credentials(self):
+        pub = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEKRBKjDYx1PwTENic/tWy2tIGt6KR4QtJ1fK2d2A9FyGFKyketJhjp3hGI4mB6fKhsTBXXWe/Yct3qS9KlYM2QQ=="
+        for path, line in ((".env", "JWT_PUBLIC_" + 'KEY="' + pub + '"'), ("c.py", "ssh_pub" + 'key = "' + pub + '"'),
+                           (".env", "KMS_KEY_" + 'ID="12345678-1234-1234-1234-123456789abc"')):
+            self.assertEqual(r.scan_for_secrets(diff_adding(path, line)), [], line)
+        self.assertTrue(r.scan_for_secrets(diff_adding(".env", "JWT_PRIVATE_" + 'KEY="' + pub + '"')))  # private by name
+
+    def test_review_round_on_9ad6c0b(self):
+        auth = "Author" + "ization"
+        # an ApiKey header inside one JS template literal
+        line = f"const headers = {{ {auth}: `ApiKey YWJjMTIzOmRlZjQ1NmdoaTc4` }}"
+        self.assertTrue(r.scan_for_secrets(diff_adding("c.ts", line)), line)
+        # Azure keys in any casing; a repeated-character key is a fixture
+        key = "tSIcPTKy/eM2LyyB7G2GRjtj17vuwesflF5Hk8H6KxI+2EpU/qNxolaPwo1/CH21LSKdHtoQ9YGu3IinpoRC8Q=="
+        for prop in ("AccountKey", "accountkey", "ACCOUNTKEY", "sharedaccesskey"):
+            line = "CONN=\"DefaultEndpointsProtocol=https;AccountName=x;" + prop + "=" + key + ";EndpointSuffix=core.windows.net\""
+            self.assertTrue(r.scan_for_secrets(diff_adding(".env", line)), prop)
+        dummy = "UseDevelopmentStorage=false;Account" + "Key=" + "A" * 43 + "=;"
+        self.assertEqual(r.scan_for_secrets(diff_adding("appsettings.json", '  "Storage": "' + dummy + '"')), [])
+        # a public-key name exempts only real public-key material
+        private_der = ("MHcCAQEEILpuk1mijSJeAvHZrqEpLs1K4LQLIDRn6p+WBk39j+6koAoGCCqGSM49AwEHoUQDQgAEqxvvPMHCaemRdXwvfmE7ACPArow5"
+                       "R0v59xrr2ZSNvBwgA01WLcgzns7nnT5INIT6G8EUkWBMfaqCrlYqOEikEA==")
+        self.assertTrue(r.scan_for_secrets(diff_adding(".env", "JWT_PUBLIC_" + 'KEY="' + private_der + '"')))
+        openssh = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGZx9Yw8Vu7Ts6Rq5Po4Nm3Zx9Yw8Vu7Ts6Rq5Po4Nm3 me@host"
+        self.assertEqual(r.scan_for_secrets(diff_adding(".env", "DEPLOY_PUB" + 'KEY="' + openssh + '"')), [])
+        self.assertTrue(r.public_key_value("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEKRBKjDYx1PwTENic/tWy2tIGt6KR4QtJ1fK2d2A9FyGF"
+                                           "KyketJhjp3hGI4mB6fKhsTBXXWe/Yct3qS9KlYM2QQ=="))
+        self.assertFalse(r.public_key_value(private_der))
+
+    def test_review_round_on_add974f(self):
+        auth = "Author" + "ization"
+        line = (f'const headers = {{ {auth}: `Digest username="deploy", realm="production", '
+                f'nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", uri="/admin", response="6629fae4' + '9393a05397450978507c4ef1"` }};')
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.ts", line)), line)
+        split = (f'const headers = {{ {auth}: "Digest" + \' username="deploy", realm="production", '
+                 'nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", uri="/admin", response="6629fae4' + '9393a05397450978507c4ef1"\' };')
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.ts", split)), split)  # scheme and fields concatenated
+        vapid = "BCkQSow2MdT8ExDYnP7VstrSBreikeELSdXytndgPRchhSspHrSYY6d4RiOJgenyobEwV11nv2HLd6kvSpWDNkE"
+        self.assertTrue(r.public_key_value(vapid))
+        self.assertEqual(r.scan_for_secrets(diff_adding(".env.example", "VAPID_PUBLIC_" + 'KEY="' + vapid + '"')), [])
+        private = "Zx9Yw8Vu7Ts6Rq5Po4Nm3Zx9Yw8Vu7Ts6Rq5Po4Nm3A"  # a 32-byte scalar: not a public point
+        self.assertFalse(r.public_key_value(private))
+        import base64 as b64
+        not_a_point = b64.urlsafe_b64encode(bytes([5]) + bytes(range(1, 65))).decode().rstrip("=")  # 65 bytes, no 0x04
+        self.assertFalse(r.public_key_value(not_a_point))
+        self.assertTrue(r.scan_for_secrets(diff_adding(".env", "VAPID_PUBLIC_" + 'KEY="' + private + '"')))
+
+    def test_review_round_on_3ce4434(self):
+        auth = '"Author' + 'ization"'
+        lines = (f'headers = {{{auth}: "Bearer "', '           "A1b2C3d4"', '           "E5f6G7h8"}')
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.py", *lines)))  # three literal lines, one header
+        plain = (f'headers = {{{auth}: "Bearer "', '           "x"', "           + token}")
+        self.assertEqual(r.scan_for_secrets(diff_adding("client.py", *plain)), [])
+        word = "Author" + "ization"
+        basic = word + ": Basic " + "OnPrY3JldDk="  # ":s\u00ebcret9" in Latin-1, as requests encodes it
+        self.assertTrue(r.scan_for_secrets(diff_adding("request.http", basic)))
+
+    def test_review_round_on_81a37d0(self):
+        auth = '"Author' + 'ization"'
+        commented = (f'headers = {{{auth}: "Bearer "', "    # Credential for the deployment service", "",
+                     '    "A1b2C3d4"', '    "E5f6G7h8"}')
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.py", *commented)))  # a comment inside the sequence
+        two_hunks = ("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@\n"
+                     f'-y = 1\n+y = 2\n x = {{{auth}: "Bearer "\n'  # the hunk ends on the scheme literal
+                     "@@ -40,3 +40,3 @@\n"
+                     ' "550e8400-e29b-"\n "41d4-a716-446655440000"\n-z = 1\n+z = 2\n')
+        self.assertEqual(r.scan_for_secrets(two_hunks), [])  # runs reset at each hunk header
+        self.assertTrue(r.comment_only("   // note", "//") and r.comment_only("  ", "#"))
+        self.assertFalse(r.comment_only("   // note", "#"))  # Python's // is floor division
+
+    def test_review_round_on_bd23bbf(self):
+        auth = '"Author' + 'ization"'
+        trailing = (f'headers = {{{auth}: "Bearer "  # deployment service', '    "A1b2C3d4"', '    "E5f6G7h8"}')
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.py", *trailing)))
+        for line in ("url = f\"postgresql://app:{os.getenv('DB_PASSWORD')}@db/prod\"",
+                     "url = f\"postgresql://app:{os.environ['DB_PASSWORD']}@db/prod\"",
+                     'url = f"postgresql://app:{get_password()}@db/prod"'):
+            self.assertEqual(r.scan_for_secrets(diff_adding("client.py", line)), [], line)
+        fallback = 'url = f"postgresql://app' + ":{os.getenv('DB_PASSWORD', 'Zx9Yw8Vu7Ts6')}" + '@db/prod"'  # assembled
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.py", fallback)))  # a literal fallback is a password
+        self.assertEqual(r.scan_for_secrets(diff_adding("forms.py", "PASSWORD_" + 'ERROR = "Password confirmation mismatch"')), [])
+
+    def test_review_round_on_42f32b2(self):
+        line = 'url = "redis://default:' + 'V7k{p9Qx2Lm5@cache.internal:6379/0"'  # a literal { in the password
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.py", line)))
+        in_dict = 'config = {"url": "redis://default:' + 'V7k{p9Qx2Lm5@cache.internal:6379/0"}'  # a later } must not swallow @
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.py", in_dict)))
+        at_fallback = 'url = f"postgresql://app' + ":{os.getenv('DB_PASSWORD', 'V7k9@Qx2Lm5')}" + '@db.internal/prod"'
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.py", at_fallback)))  # an @ inside a quoted fallback
+        escaped = 'url = f"postgresql://app' + ":{os.getenv('DB_PASSWORD', 'V7k9\\'Qx2Lm5')}" + '@db.internal/prod"'
+        self.assertIn("\\'", escaped)
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.py", escaped)))  # an escaped quote inside the fallback
+        raw_at = 'url = r"postgresql://app' + ':V7k{p9Qx2Lm5\\@db.internal/prod?application_name=worker}"'
+        self.assertIn("\\@", raw_at)
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.py", raw_at)))  # an unquoted \@ is still the delimiter
+        self.assertEqual(r.scan_for_secrets(diff_adding("client.py", "url = f\"postgresql://app:{os.getenv('DB_PASSWORD')}@db/x\"")), [])
+        auth = '"Author' + 'ization"'
+        two = (f'headers = {{{auth}: "Bearer "  # deployment service', '    "A1b2C3d4' + 'E5f6G7h8"}')
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.py", *two)))
+        import time
+        start = time.perf_counter()
+        r.secret_name("x://a:" + "{ab}" * 3000 + " ")  # many brace groups and no @: no exponential backtracking
+        self.assertLess(time.perf_counter() - start, 2)
+
+    def test_review_round_on_30bf6a2(self):
+        js = ("const config = {url: `redis://default:" + "V7k{p9'Qx2Lm5@cache.internal:6379/0`, label: `worker's cache`};")
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.js", js)))  # a quote in the password, another later
+        for line in ("const url = `postgresql://app:${process.env.DB_PASSWORD}@db.internal/prod`;",
+                     'const url = `postgresql://app:${config["db"].password}@db/prod`;'):
+            self.assertEqual(r.scan_for_secrets(diff_adding("client.js", line)), [], line)
+        fallback = "const url = `postgresql://app" + ":${process.env.DB_PASSWORD ?? 'Zx9Yw8Vu7Ts6'}@db/prod`;"  # assembled
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.js", fallback)))  # a literal fallback is a password
+        auth = '"Author' + 'ization"'
+        tok = "A1b2C3d4E5f6G7h8"
+        paren = f'headers = {{{auth}: "Bearer " + ("' + tok + '")}}'
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.py", paren)))
+        encrypted = ("MIHsMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAiEjLMGRP6n2wICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEMZm"
+                     "2fall1ddK8imsyxFctkEgZDIYNfltcLXrisVy9940UF1DXqEH1fGVEJNW29fXAF+LnlOa2Bj5jEX8S8xTYc+ddvj373O/cIJdWkoDY0J"
+                     "MZVepdGk0k71t/dmVZC9Sb0ibcrc+4DjrteBloX1/7DzAtu17GiWKmb2RG7xl4yRzfWNdwMivh7g0lABQWpww6UtOGhi70unA3e+OX0"
+                     "wcFfqWEc=")
+        self.assertFalse(r.public_key_value(encrypted))  # EncryptedPrivateKeyInfo: OCTET STRING after the algorithm
+        self.assertTrue(r.scan_for_secrets(diff_adding(".env", "JWT_PUBLIC_" + 'KEY="' + encrypted + '"')))
+        header = 'diff --git a/src b/dist/service.py "b/src/caf\\303\\251.py"'
+        self.assertEqual(r.header_paths(header), ("src b/dist/service.py", "src/caf\u00e9.py"))
+        section = (header + "\nsimilarity index 90%\nrename from src b/dist/service.py\nrename to \"src/caf\\303\\251.py\"\n"
+                   "--- a/src b/dist/service.py\n+++ \"b/src/caf\\303\\251.py\"\n@@ -1 +1 @@\n-a\n+b\n")
+        self.assertEqual(r.section_paths(section), ("src b/dist/service.py", "src/caf\u00e9.py"))
+        kept, skipped = r.build_diff(section)
+        self.assertEqual(skipped, [])  # an ordinary source destination is reviewed, not excluded as dist/*
+
+    def test_review_round_on_9f00e87(self):
+        brace = "url = f\"redis://default" + ":{os.getenv('DB_PASSWORD', 'V7k}p9Qx2Lm5') }@cache.internal:6379/0\""
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.py", brace)))  # a } inside the quoted fallback
+        ref = "url = f\"redis://default" + ":{os.getenv('DB_PASSWORD') }@cache.internal:6379/0\""
+        self.assertEqual(r.scan_for_secrets(diff_adding("client.py", ref)), [])
+        quoted_open = "u = 'redis://default" + ":{'{' }Zx9 Yw8Vu7Ts6@cache'"  # a { inside quotes: raw depth still open
+        self.assertTrue(r.scan_for_secrets(diff_adding("client.py", quoted_open)))
+        many = {f"node_modules/p{i}/index.js" for i in range(r.TRACKED_LOOKUP_LIMIT + 1)}
+        raw = "".join(f"diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1 @@\n+x\n"
+                      for p in sorted(many))
+        calls = []
+        with mock.patch.object(r, "git_run", return_value=mock.Mock(returncode=0, stdout="\0".join(sorted(many)).encode() + b"\0", stderr=b"")), \
+                mock.patch.object(r, "tracked_on_base", side_effect=lambda *a: calls.append(a) or False):
+            self.assertEqual(r.ignored_paths(raw, "o/r", "main"), many)
+        self.assertEqual(calls, [])  # withheld without one API call per path
+
+    def test_the_docs_example_uses_python3(self):
+        self.assertIn("python3 .github/review/review.py", r.__doc__)
+
+
 class FakeStream:
     request_id = "req_test123"
 
@@ -1550,7 +2238,8 @@ class FakeStream:
 def run_with_fakes(comment, changed_files, input_tokens=1000, output_tokens=1000, comments_page=None,
                    stop_reason="end_turn", text="**Verdict:** fine", attempts=None, reject_task_budget=False,
                    minimize_fails=False, minimized_ids=(), list_fails=False, diff=None, pr_title="t", pr_body="b",
-                   head_ref="f", base_ref="main"):
+                   head_ref="f", base_ref="main", heads=None, diff_error=None, file_pages=None, permission=None,
+                   env=None, ignored=frozenset()):
     """Run run_review with fake gh/client. Returns (return_code, gh_calls, request_kwargs).
 
     `attempts` scripts successive API responses as dicts (stop_reason, text, output_tokens);
@@ -1558,6 +2247,7 @@ def run_with_fakes(comment, changed_files, input_tokens=1000, output_tokens=1000
     """
     calls, stream_kwargs = [], []
     script = list(attempts or [{"stop_reason": stop_reason, "text": text, "output_tokens": output_tokens}])
+    head_reads = []
 
     def fake_gh(*a, payload=None, check=True):  # noqa: ARG001
         calls.append((a, payload))
@@ -1570,10 +2260,25 @@ def run_with_fakes(comment, changed_files, input_tokens=1000, output_tokens=1000
                        else RuntimeError("gh api graphql failed: Resource not accessible by integration"))
             return ""
         if a[:2] == ("pr", "view"):
+            head = ""
+            if heads:  # successive reads of the PR head, the last one repeating
+                head = heads[min(len(head_reads), len(heads) - 1)]
+                head_reads.append(head)
             return json.dumps({"title": pr_title, "body": pr_body, "baseRefName": base_ref, "headRefName": head_ref,
-                               "additions": 1, "deletions": 1, "changedFiles": changed_files})
+                               "headRefOid": head, "additions": 1, "deletions": 1, "changedFiles": changed_files})
         if a[:2] == ("pr", "diff"):
+            if diff_error:
+                raise RuntimeError(diff_error)
             return diff if diff is not None else DIFF
+        if a[0] == "api" and any(part.endswith("/files") for part in a):
+            return json.dumps(file_pages or [[]])
+        if a[0] == "api" and any("/collaborators/" in part for part in a):
+            if permission is None:
+                raise RuntimeError("gh api failed: HTTP 404")
+            base = {"maintain": "write", "triage": "read"}.get(permission, permission)
+            if isinstance(permission, tuple):  # (custom role name, base permission)
+                return json.dumps({"role_name": permission[0], "permission": permission[1]})
+            return json.dumps({"permission": base, "role_name": permission})
         if a[0] == "api" and "--slurp" in a:
             if list_fails:
                 raise RuntimeError("gh api failed: HTTP 502")
@@ -1602,8 +2307,12 @@ def run_with_fakes(comment, changed_files, input_tokens=1000, output_tokens=1000
 
     old_gh, old_client = r.gh, r.anthropic.Anthropic
     r.gh, r.anthropic.Anthropic = fake_gh, lambda: FakeClient
+    # a clean environment: the CI runner sets GITHUB_ACTIONS, which turns on the commenter permission check
+    clean = {k: v for k, v in os.environ.items() if k not in ("GITHUB_ACTIONS", "COMMENT_AUTHOR")}
     try:
-        rc = r.run_review(types.SimpleNamespace(repo="o/r", pr="68", comment=comment, no_post=False, dry_run=False))
+        with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
+                mock.patch.object(r, "ignored_paths", lambda raw, *a: set(ignored)):  # no real git: same in every repo
+            rc = r.run_review(types.SimpleNamespace(repo="o/r", pr="68", comment=comment, no_post=False, dry_run=False))
     finally:
         r.gh, r.anthropic.Anthropic = old_gh, old_client
     return rc, calls, stream_kwargs

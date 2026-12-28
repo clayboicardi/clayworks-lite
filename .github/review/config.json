@@ -70,7 +70,8 @@
     "deadline_seconds": 2100,
     "retry_min_remaining_seconds": 900,
     "custom_model_max_tokens": 32000,
-    "task_budget_headroom": 8000
+    "task_budget_headroom": 8000,
+    "gh_timeout_seconds": 300
   },
   "exclude_paths": [
     "package-lock.json",
@@ -88,5 +89,7 @@
     "*.pdf",
     "*.woff",
     "*.woff2"
-  ]
+  ],
+  "private_paths": [],
+  "withhold_gitignored": true
 }

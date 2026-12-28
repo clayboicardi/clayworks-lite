@@ -8,12 +8,15 @@ Triggered by a PR comment such as:
 
 Runs in GitHub Actions (see .github/workflows/claude-review.yml) or locally:
 
-    python .github/review/review.py --pr 67 --comment "/review model=haiku effort=low" --no-post
+    python3 .github/review/review.py --pr 67 --comment "/review model=haiku effort=low" --no-post
+
+(The workflow calls `python`: setup-python puts that on the runner's PATH.)
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import fnmatch
 import json
 import os
@@ -22,6 +25,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 import anthropic
@@ -32,9 +36,32 @@ COMMENT_LIMIT = 60000  # GitHub caps comment bodies at 65536 characters
 TASK_BUDGET_BETA = "task-budgets-2026-03-13"
 BOT_LOGIN = "github-actions[bot]"  # the workflow's GITHUB_TOKEN identity; only its comments are touched
 SCAN_MARKER = "<!-- claude-review:scan-notice -->"  # secret-scan notices: own marker, so they never collapse a review
+USAGE_MARKER = "<!-- claude-review:usage -->"
+FOOTER_START = "\n\n---\n<sub>"  # where a review's footer begins; truncation keeps everything from here on
+WRITE_ROLES = ("admin", "maintain", "write")  # who may spend the API key: real repository write access
 FLAG_RE = re.compile(r"^([a-z_]+)=(\S+)$")
 MODEL_ID_RE = re.compile(r"^claude-[a-z0-9][a-z0-9.\-]{0,60}$")  # also keeps the comment marker safe
+# A full model ID is accepted only for a family and version that takes adaptive thinking and effort (4.6 and
+# later), since call_model always sends both: Claude 4.5 and earlier reject adaptive thinking with a 400.
+ADAPTIVE_ID_RE = re.compile(r"^claude-(?:opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$")
 KNOWN_FLAGS = {"model", "effort", "focus", "max_tokens", "scan"}
+
+
+def id_version(model_id: str) -> tuple[int, int] | None:
+    """(major, minor) of a full Claude model ID ("claude-sonnet-4-6" -> (4, 6)); None for any other shape."""
+    m = ADAPTIVE_ID_RE.match(model_id)
+    return (int(m.group(1)), int(m.group(2) or 0)) if m else None
+
+
+def adaptive_capable(model_id: str) -> bool:
+    v = id_version(model_id)
+    return v is not None and v >= (4, 6)
+
+
+def xhigh_capable(model_id: str) -> bool:
+    """Effort xhigh arrived with Claude 4.7; the API rejects it on 4.6 as a hard error."""
+    v = id_version(model_id)
+    return v is not None and v >= (4, 7)
 
 
 class UsageError(Exception):
@@ -65,12 +92,19 @@ def disarm_deadline() -> None:
 # --------------------------------------------------------------------------- gh
 
 
+GH_TIMEOUT = CONFIG["limits"].get("gh_timeout_seconds", 300)  # one stalled GitHub call must not eat the whole job
+
+
 def gh(*args: str, payload: dict | None = None, check: bool = True) -> str:
-    result = subprocess.run(
-        ["gh", *args],
-        input=json.dumps(payload).encode("utf-8") if payload is not None else None,
-        capture_output=True,  # bytes: text=True would turn a bare \r inside a line into a newline
-    )
+    try:
+        result = subprocess.run(
+            ["gh", *args],
+            input=json.dumps(payload).encode("utf-8") if payload is not None else None,
+            capture_output=True,  # bytes: text=True would turn a bare \r inside a line into a newline
+            timeout=GH_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"gh {' '.join(args[:3])} timed out after {GH_TIMEOUT}s") from None
     stdout = result.stdout.decode("utf-8", errors="replace")
     if check and result.returncode != 0:
         stderr = result.stderr.decode("utf-8", errors="replace")
@@ -127,7 +161,11 @@ def post_review_comment(repo: str, pr: str, marker: str, body: str, collapse_pre
     """
     body = f"{marker}\n{body}"
     if len(body) > COMMENT_LIMIT:
-        body = body[:COMMENT_LIMIT] + "\n\n_(comment truncated to fit GitHub's size limit; full text is in the workflow log)_"
+        # cut the model's text, never the footer after it (model, tokens, cost, request ID)
+        cut = body.rfind(FOOTER_START)
+        footer = body[cut:] if cut != -1 and len(body) - cut <= 4000 else ""
+        note = "\n\n_(comment truncated to fit GitHub's size limit; full text is in the workflow log)_"
+        body = body[:COMMENT_LIMIT - len(footer) - len(note)] + note + footer
     previous: list[str] = []
     if collapse_previous:
         try:  # filter in Python, never in a jq expression built from commenter-controlled text
@@ -157,7 +195,7 @@ def usage_text() -> str:
     return (
         "**Usage:** `/review [model=...] [effort=...] [focus=...] [max_tokens=...]` "
         "then optional free-text instructions on the following lines.\n\n"
-        f"- `model`: {', '.join(CONFIG['models'])} (default `{d['model']}`), or a full `claude-...` model ID\n"
+        f"- `model`: {', '.join(CONFIG['models'])} (default `{d['model']}`), or a full `claude-...` model ID (Claude 4.6 or later)\n"
         f"- `effort`: {', '.join(CONFIG['efforts'])} (default `{d['effort']}`)\n"
         f"- `focus`: {', '.join(available_focuses())} (default `{d['focus']}`)\n"
         f"- `scan`: on or off (default `{d['scan']}`). On refuses to send a diff that looks like it contains credentials\n"
@@ -183,6 +221,10 @@ def parse_comment(body: str) -> tuple[dict, str]:
     note_words: list[str] = []
     in_flags = True
     for tok in first[1:]:
+        if in_flags and re.fullmatch(r"[a-z_]+=", tok):  # `max_tokens=` or `max_tokens= 5000`: never silently the default
+            key = tok[:-1]
+            raise UsageError(f"Option `{key}` needs a value, written with no space after `=`." if key in KNOWN_FLAGS
+                             else f"Unknown option `{key}`.")
         m = FLAG_RE.match(tok) if in_flags else None
         if m:
             key, val = m.groups()
@@ -201,10 +243,16 @@ def parse_comment(body: str) -> tuple[dict, str]:
         prices = CONFIG["models"][opts["model"]]
     elif MODEL_ID_RE.match(str(opts["model"])):
         model_id, prices = opts["model"], None
+        if id_version(model_id) is None:
+            raise UsageError(f"Unrecognized model ID `{model_id}`: use `claude-<opus|sonnet|haiku|fable|mythos>-<version>`.")
+        if not adaptive_capable(model_id):
+            raise UsageError(f"Model `{model_id}` doesn't take adaptive thinking (full IDs: Claude 4.6 or later only).")
     else:
         raise UsageError(f"Unknown model `{opts['model']}`.")
     if opts["effort"] not in CONFIG["efforts"]:
         raise UsageError(f"Unknown effort `{opts['effort']}`.")
+    if opts["effort"] == "xhigh" and id_version(model_id) is not None and not xhigh_capable(model_id):
+        raise UsageError(f"Effort `xhigh` needs Claude 4.7 or later; `{model_id}` takes low, medium, high or max.")
     if opts["focus"] not in available_focuses():
         raise UsageError(f"Unknown focus `{opts['focus']}`.")
     if opts["scan"] not in ("on", "off"):
@@ -260,9 +308,13 @@ def estimate_cost(prices: dict | None, usages: list) -> float | None:
     return usd
 
 
-def lower_effort(effort: str) -> str | None:
+def lower_effort(effort: str, model_id: str = "") -> str | None:
+    """The next effort down; `xhigh` is skipped for a model too old for it (Claude 4.6 takes max but not xhigh)."""
     i = CONFIG["efforts"].index(effort)
-    return CONFIG["efforts"][i - 1] if i > 0 else None
+    lower = CONFIG["efforts"][i - 1] if i > 0 else None
+    if lower == "xhigh" and id_version(model_id) is not None and not xhigh_capable(model_id):
+        return lower_effort(lower, model_id)
+    return lower
 
 
 def call_model(client: anthropic.Anthropic, opts: dict, effort: str, system: str, user: str):
@@ -340,32 +392,102 @@ def unquote_git(token: str) -> str:
     return out.decode("utf-8", errors="replace")
 
 
-def diff_git_path(header: str) -> str:
-    """Destination path from a `diff --git` header line, quoted or not."""
-    rest = header[len("diff --git "):].strip()
+GIT_QUOTED = r'"(?:[^"\\]|\\.)*"'
+# both sides quoted, or exactly one: an unquoted side runs to the quoted one (it may hold " b/" itself)
+HEADER_SIDES_RES = (re.compile(f"({GIT_QUOTED}) ({GIT_QUOTED})"), re.compile(f"(a/.*) ({GIT_QUOTED})"),
+                    re.compile(f"({GIT_QUOTED}) (b/.*)"))
+
+
+def _strip_side(path: str, prefix: str) -> str:
+    return path[len(prefix):] if path.startswith(prefix) else path
+
+
+def header_paths(header: str) -> tuple[str, str] | None:
+    """(old, new) path of a `diff --git` header line, quoted or not; None when the line can't be split for sure.
+
+    Git quotes only unusual characters, so an unquoted `a/src b/x b/src b/x` names one file `src b/x` (both halves
+    agree) but `a/p b/q b/r` could be `p b/q` -> `r` or `p` -> `q b/r`: that is left to the section's
+    rename/copy/---/+++ lines, which name one path each (`section_paths`)."""
+    rest = header[len("diff --git "):].rstrip("\r\n")  # a trailing space can be part of an unquoted path
     if '"' in rest:
-        fields = GIT_FIELD_RE.findall(rest)
-        if len(fields) >= 2:
-            new = unquote_git(fields[-1])
-            return new[2:] if new.startswith("b/") else new
-    m = re.match(r"a/(.*) b/(.*)", rest)
-    return m.group(2) if m else rest
+        m = next(filter(None, (pattern.fullmatch(rest) for pattern in HEADER_SIDES_RES)), None)
+        if not m:
+            return None
+        return _strip_side(unquote_git(m.group(1)), "a/"), _strip_side(unquote_git(m.group(2)), "b/")
+    if not rest.startswith("a/") or " b/" not in rest:
+        return None
+    if rest.count(" b/") == 1:
+        old, new = rest[2:].split(" b/")
+        return old, new
+    half = (len(rest) - 5) // 2  # `a/P b/P`: the same path on both sides splits exactly in the middle
+    if (len(rest) - 5) % 2 == 0 and rest[2 + half:half + 5] == " b/" and rest[2:2 + half] == rest[half + 5:]:
+        return rest[2:2 + half], rest[half + 5:]
+    return None
+
+
+# metadata lines that name exactly one path each: (line start, side, prefix the path carries)
+_PATH_LINES = (("rename from ", "old", ""), ("copy from ", "old", ""), ("--- ", "old", "a/"),
+               ("rename to ", "new", ""), ("copy to ", "new", ""), ("+++ ", "new", "b/"))
+
+
+def _line_path(text: str, prefix: str) -> str | None:
+    """The one path a metadata line names ("rename to X", "+++ b/X"), quoted or not; None for /dev/null."""
+    text = text.rstrip("\r").rstrip("\t")
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        text = unquote_git(text)
+    if text == "/dev/null":
+        return None
+    return _strip_side(text, prefix) if prefix else text
+
+
+def section_paths(section: str) -> tuple[str | None, str | None] | None:
+    """(old, new) path of one file's diff section, and every path it names; None (unknown) if no line says.
+
+    The header decides when it can be split for sure; otherwise the rename/copy/---/+++ lines before the first
+    hunk do. A side that only /dev/null names (an added or deleted file) is the other side's path."""
+    lines = section.split("\n")
+    header = lines[0].rstrip("\r")
+    sides: dict[str, str | None] = {"old": None, "new": None}
+    renamed = False
+    for line in lines[1:]:
+        if line.startswith("@@"):  # the metadata ends at the first hunk
+            break
+        for start, side, prefix in _PATH_LINES:
+            if line.startswith(start):
+                path = _line_path(line[len(start):], prefix)
+                if path is not None and sides[side] is None:
+                    sides[side] = path
+                renamed = renamed or not start.startswith(("---", "+++"))
+                break
+    parsed = header_paths(header)
+    certain = parsed is not None and ('"' in header or header.count(" b/") == 1)
+    old, new = sides["old"], sides["new"]
+    if certain or (old is None and new is None):
+        return parsed  # a symmetric `a/P b/P` split is used only when no line names the path
+    if renamed and (old is None or new is None):
+        return None  # a rename or copy that names only one side: withheld, not guessed
+    if not renamed:  # an unrenamed file has one path; /dev/null on one side means it was added or deleted
+        old = new = new or old
+    return old, new
 
 
 def split_diff(diff: str) -> list[tuple[str, str]]:
-    """Return [(path, section_text)] for each file in a unified diff."""
-    sections, current, path = [], [], None
+    """Return [(path, section_text)] for each file in a unified diff. `path` is the new path, or the raw header line
+    when the section does not say (`section_paths` is None): that never matches an exclusion, so it is sent and
+    scanned, unless `is_private` withholds it."""
+    raw_sections, current = [], []
     for line in re.findall(r"[^\n]*\n|[^\n]+", diff):
-        if line.startswith("diff --git "):
-            if current:
-                sections.append((path, "".join(current)))
-            current = [line]
-            path = diff_git_path(line.strip())
-        else:
-            current.append(line)
+        if line.startswith("diff --git ") and current:
+            raw_sections.append("".join(current))
+            current = []
+        current.append(line)
     if current:
-        sections.append((path, "".join(current)))
-    return sections
+        raw_sections.append("".join(current))
+    out = []
+    for section in raw_sections:
+        paths = section_paths(section) if section.startswith("diff --git ") else None
+        out.append((paths[1] if paths and paths[1] else section.split("\n", 1)[0].strip(), section))
+    return out
 
 
 def number_lines(section: str) -> str:
@@ -388,15 +510,111 @@ def number_lines(section: str) -> str:
     return "\n".join(out) + "\n"
 
 
+def diff_git_path(header: str) -> str:
+    """Destination path from a `diff --git` header line alone (the raw text when it can't be split for sure)."""
+    paths = header_paths(header)
+    return paths[1] if paths else header[len("diff --git "):].rstrip("\r\n")
+
+
+def _matches(path: str, patterns) -> bool:
+    return any(fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(os.path.basename(path), pat) for pat in patterns)
+
+
 def is_excluded(path: str) -> bool:
-    return any(fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(os.path.basename(path), pat)
-               for pat in CONFIG["exclude_paths"])
+    return _matches(path, CONFIG["exclude_paths"])
 
 
-def build_diff(raw: str) -> tuple[str, list[str]]:
+PRIVATE_LABEL = "(a private file, name withheld)"
+REPO_ROOT = HERE.parents[1]
+
+
+def is_private(section: str, ignored: "set[str] | frozenset[str]" = frozenset()) -> bool:
+    """A file whose name and contents must never reach the API: one of its decoded paths (old or new, so a rename
+    out of a private directory counts) matches config `private_paths` or is in `ignored` (what .gitignore ignores).
+    Fails closed: a section whose paths can't be read is private."""
+    paths = section_paths(section)
+    pats = CONFIG.get("private_paths", [])
+    if paths is None:
+        return True
+    return any(p is not None and (_matches(p, pats) or p in ignored) for p in paths)
+
+
+def git_run(args: list[str], input: bytes | None = None) -> subprocess.CompletedProcess:
+    """git in the checkout, bounded like `gh`: a stall or a missing git binary is a RuntimeError that says so."""
+    try:
+        return subprocess.run(["git", *args], input=input, capture_output=True, cwd=REPO_ROOT, timeout=GH_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"git {args[0]} timed out after {GH_TIMEOUT}s") from None
+    except OSError as e:
+        raise RuntimeError(f"git {args[0]} could not run: {e}") from None
+
+
+TRACKED_LOOKUP_LIMIT = 40
+
+
+def tracked_on_base(repo: str, base: str, path: str) -> bool:
+    """Whether the PR's base branch already has this file (GitHub contents API). Any failure to tell counts as no,
+    so the file stays withheld."""
+    try:
+        gh("api", "-X", "GET", f"repos/{repo}/contents/{urllib.parse.quote(path)}", "-f", f"ref={base}", "--silent")
+        return True
+    except RuntimeError as e:
+        if "HTTP 404" not in str(e):
+            print(f"::warning::Could not check whether {base} tracks a withheld file: {e}", file=sys.stderr)
+        return False
+
+
+def ignored_paths(raw_diff: str, repo: str = "", base: str = "") -> set[str]:
+    """The diff's paths that the checked-out (default-branch) .gitignore files ignore (`git check-ignore
+    --no-index`) and that the default branch does not track: a file a PR force-adds past .gitignore (an .env,
+    personal exports) is private, while a long-tracked file that happens to match a pattern is reviewed as usual.
+    Off when config `withhold_gitignored` is false. Known limit: the ignore rules are the checkout's (the default
+    branch), so a PR into another base whose own .gitignore differs can have a new file withheld; the review says how
+    many were, and the reverse (a path only the base ignores) is reviewed. A PR adding more than
+    TRACKED_LOOKUP_LIMIT ignored paths has them all withheld without asking GitHub about each. Fails closed per path:
+    when git can't answer for a path (one
+    beyond a symbolic link or inside a submodule makes `check-ignore` exit 128), that path is withheld and the rest
+    of the review goes ahead."""
+    if not CONFIG.get("withhold_gitignored", True):
+        return set()
+    paths = sorted({p for _, section in split_diff(raw_diff) for p in (section_paths(section) or ()) if p})
+    if not paths:
+        return set()
+
+    def check(batch: list[str]) -> set[str] | None:  # None: git could not answer for this batch
+        res = git_run(["check-ignore", "--no-index", "-z", "--stdin"], input=("\0".join(batch) + "\0").encode())
+        if res.returncode not in (0, 1):  # 1: none ignored
+            print(f"::warning::git check-ignore failed: {res.stderr.decode('utf-8', 'replace').strip()[:300]}",
+                  file=sys.stderr)
+            return None
+        return {p for p in res.stdout.decode("utf-8", "replace").split("\0") if p}
+
+    ignored = check(paths)
+    if ignored is None:  # find the paths git can't answer for, and withhold those
+        ignored = set()
+        for p in paths:
+            one = check([p])
+            ignored |= {p} if one is None else one
+    if not ignored:
+        return ignored
+    if repo and base:  # the PR's base can differ from the default-branch checkout: ask GitHub about the base itself
+        if len(ignored) > TRACKED_LOOKUP_LIMIT:  # one API call each would outrun the deadline: withhold them all
+            print(f"::warning::{len(ignored)} ignored paths; withholding all without per-file lookups", file=sys.stderr)
+            return ignored
+        return {p for p in ignored if not tracked_on_base(repo, base, p)}
+    listed = git_run(["ls-files", "-z", "--", *(f":(literal){p}" for p in sorted(ignored))])
+    if listed.returncode != 0:  # can't tell which are tracked: withhold them all
+        print(f"::warning::git ls-files failed: {listed.stderr.decode('utf-8', 'replace').strip()[:300]}", file=sys.stderr)
+        return ignored
+    return ignored - set(listed.stdout.decode("utf-8", "replace").split("\0"))
+
+
+def build_diff(raw: str, ignored: "set[str] | frozenset[str]" = frozenset()) -> tuple[str, list[str]]:
     kept, skipped = [], []
     for path, section in split_diff(raw):
-        if is_excluded(path):
+        if is_private(section, ignored):
+            skipped.append(PRIVATE_LABEL)  # neither its contents nor its name is sent
+        elif is_excluded(path):
             skipped.append(path)
         else:
             kept.append(number_lines(section))
@@ -417,22 +635,149 @@ BLOCK_INDICATOR = r"[|>](?:[+\-][0-9]?|[0-9][+\-]?)?"  # YAML block scalar heade
 class AssignedCredential:
     """A quoted assignment `name = "value"` (or `name: "value"`) whose NAME ends in api_key / secret / passwd /
     password / passphrase / pwd / pass / token, optionally followed by delimited words (AWS_SECRET_ACCESS_KEY, DATABASE_PASSWORD_PROD, mytoken)
-    but not by glued letters (secretary), and whose VALUE is 20+ characters of [A-Za-z0-9_-+/=.].
+    but not by glued letters (secretary), and whose VALUE is 20+ characters of [A-Za-z0-9_-+/=.], words of which may be
+    separated by single spaces (a passphrase) unless the value reads as prose or the name describes the field.
 
     Linear time: the lookbehind starts a match only at the beginning of an identifier, so a long run such as
     `token_token_token_...` is consumed once instead of once per `token` inside it, and only the tail of the
     identifier is checked for the keyword.
     """
     ASSIGN = re.compile(r"(?<![A-Za-z0-9_\-])([A-Za-z0-9_\-]+)['\"]?\s*[:=]\s*(?:" + ANNOTATION_SRC + r")?"
-                        r"(?:[rRbBuUfF]{1,2})?(['\"])([A-Za-z0-9_\-+/=.]{20,})\2")
+                        r"(?:[rRbBuUfF]{1,2})?(['\"])([A-Za-z0-9_\-+/=.]+(?: [A-Za-z0-9_\-+/=.]+){0,15})\2")
     NAME_END = re.compile(r"(?:api[_-]?key|secret|passwd|password|passphrase|pwd|token|(?<![a-z0-9])pass)(?:[_\-][A-Za-z0-9]+)*$", re.I)
 
     def search(self, text: str):
         for m in self.ASSIGN.finditer(text):
+            value = m.group(3)
+            if len(value) < 20 or (" " in value and (prose_like(value) or spaced_descriptor(m.group(1)))):
+                continue
             tail = self.NAME_END.search(m.group(1)[-200:])
-            if tail and not metadata_name(tail.group()) and not exempt_value(m.group(3), m.group(2)):
+            if tail and not metadata_name(tail.group()) and not exempt_value(value, m.group(2)):
                 return m
         return None
+
+
+# Words a spaced passphrase (`correct horse battery staple`) is very unlikely to hold but a sentence almost always
+# does: a quoted value with whitespace counts as a credential only without them.
+PROSE_WORDS = frozenset((
+    "a an the to of in on at by for from with and or but not no is are was were be been it its this that these those "
+    "your you my our their please must should can cannot could will would may enter set use missing invalid required "
+    "provided expected").split())
+
+
+# Words after the credential keyword that make a name describe the credential field rather than hold it
+# (`PASSWORD_HINT`, `token_help`). Used only for whitespace-bearing values, which are text more often than secrets.
+SPACED_DESCRIPTOR_WORDS = frozenset(
+    "HINT PROMPT HELP LABEL MESSAGE MSG TEXT DESCRIPTION DESC PLACEHOLDER QUESTION TITLE ERROR ERR".split())
+
+
+SPACED_NAME_RE = re.compile(r"(?i)(?:passwd|password|passphrase|pwd|secret|(?<![a-z0-9])pass)(?:[_\-][A-Za-z0-9]+)*$")
+
+
+def spaced_descriptor(name: str) -> bool:
+    """True when a name must not take a whitespace-bearing value as a credential: it doesn't end in a password-family
+    word (`token = "identifier string number"` is lexer data, `cache_key = "a b c"` a key), or a descriptor follows
+    the credential word (`PASSWORD_HINT`)."""
+    if not SPACED_NAME_RE.search(name[-200:]):
+        return True
+    words = re.split(r"[_\-.]", name.upper())
+    last = max((i for i, word in enumerate(words) if any(word.endswith(k) for k in CREDENTIAL_WORDS)), default=-1)
+    return any(word in SPACED_DESCRIPTOR_WORDS for word in words[last + 1:])
+
+
+def prose_like(value: str) -> bool:
+    """A whitespace-bearing quoted value that reads as a sentence or a message template, not a passphrase: it holds a
+    function word, ends in sentence punctuation, or has a format placeholder (`%s`, `{}`, `{0}`)."""
+    words = value.split()
+    tail = value.rstrip()[-1:]
+    return ((tail != "" and tail in ".?!:,;")
+            or any(w.strip(".,;:!?'\"()").lower() in PROSE_WORDS for w in words)
+            or bool(re.search(r"%[sdrf]|\{\d*\}", value)))
+
+
+URL_EXAMPLE_PASSWORD_RE = re.compile(r"(?i)(?:password|passwd|pass|pwd|secret|changeme|example|test|demo)\d{1,6}")
+# Only on a local or documentation host is `password123` an example: on `payments-db.corp.internal` it is a weak real one.
+EXAMPLE_HOST_RE = re.compile(
+    r"(?i)localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|::1|(?:[a-z0-9-]+\.)*(?:localhost|test|example|invalid)"
+    r"|(?:[a-z0-9-]+\.)*example\.(?:com|org|net)")
+# a local service's stock password, an example only on a local or documentation host (postgres://postgres:postgres@localhost)
+LOCAL_DEFAULT_PASSWORDS = frozenset("postgres root admin mysql mongo mongodb redis guest user dev sa".split())
+URL_HOST_RE = re.compile(r"\[[^\]\s/]*\]|[^/:?#\s\\'\"`),;<>\]]*")  # stops at the punctuation that follows a URL in text
+
+
+class UrlCredential:
+    """The password of a `scheme://user:<password>@host` URL anywhere on a line (`DATABASE_URL=postgres://app:<password>@db`,
+    `redis://:<password>@cache`), whatever the setting is called. A reference (`${DB_PASSWORD}`, `$PW`, `{pw}`, `%s`,
+    `<password>`) or placeholder (`password`, `secret`, `****`) is not a credential."""
+    def search(self, text: str):
+        for user, secret, host in url_passwords(text):
+            local_default = EXAMPLE_HOST_RE.fullmatch(host) and (
+                URL_EXAMPLE_PASSWORD_RE.fullmatch(secret) or secret == user or secret.lower() in LOCAL_DEFAULT_PASSWORDS)
+            if (is_reference(secret, '"') or placeholder_only(secret) or FSTRING_SIMPLE_REF_RE.fullmatch(secret)
+                    or local_default
+                    or (secret.startswith("{")  # {os.getenv('DB_PASSWORD')}, or `{ ... }` with inner padding
+                        and is_fstring_reference(re.sub(r"(?<=\{)\s+|\s+(?=\})", "", secret)))
+                    or JS_MEMBER_REF_RE.fullmatch(secret)  # ${process.env.DB_PASSWORD}
+                    or re.fullmatch(r"%(?:\([A-Za-z_]\w*\))?[sdr]|\{\d*\}|:[A-Za-z_]\w*", secret)):
+                continue
+            return secret or True
+        return None
+
+
+BASIC_AUTH_EXAMPLES = frozenset(("Aladdin:open sesame", "test:123\u00a3"))  # RFC 7617 section 2 and 2.1
+
+
+# a line that continues a string-literal sequence: it starts with a literal, optionally after `+` and a prefix
+LITERAL_CONTINUATION_RE = re.compile(r"""\s*(?:\+\s*)?(?:[rRbBuUfF]{1,2})?["'`]""")
+
+
+class AuthorizationHeader:
+    """A credential in an HTTP Authorization header (`Authorization: Bearer <token>`, `"Authorization": "Basic
+    <base64>"`, `-H 'Authorization: token ...'`) or a quoted `"Bearer <token>"` literal. The value must be
+    credential-shaped: a Basic value that decodes to `user:password`, or a 16+ character token holding a letter and a
+    digit. A reference (`$TOKEN`, `{token}`, `${{ secrets.X }}`) or placeholder (`<token>`, `YOUR_TOKEN_HERE`) is not."""
+    HEADER = re.compile(r"(?i)(?<![A-Za-z0-9_])authorization['\"`]?\s*[:=,]\s*['\"`]?\s*(bearer|basic|token|bot|digest|apikey|api-key)"
+                        r"[ \t]+([A-Za-z0-9._~+/\-]+=*)(?![A-Za-z0-9._~+/\-{}$<])")  # unbounded: JWTs can be long
+    LITERAL = re.compile(r"(?i)['\"`](bearer|basic)[ \t]+([A-Za-z0-9._~+/\-]+=*)['\"`]")
+    # Digest puts `name=value` fields after the scheme; its `response` (an MD5/SHA-256 hex digest) is the credential
+    DIGEST = re.compile(r"(?i)(?<![A-Za-z0-9_])authorization['\"`]?\s*[:=,]\s*['\"`]?\s*digest[ \t]"
+                        r"[^\n]{0,2000}?(?<![A-Za-z0-9_])response\s*=\s*\\?\"?([0-9a-f]{32,128})\b", re.I)
+
+    def search(self, text: str):
+        # `"Bearer " "A1b2..."` and `"Bearer " + "A1b2..."` build one header: join adjacent same-quote literals
+        # \s: the next line's literal counts too; mixed quotes and a prefix on the next literal (b"..." r'...') join
+        joined = re.sub(r"""["'`]\s*(?:\+[\s(]*)?(?:[rRbBuUfF]{1,2})?["'`]""", "", text)  # backticks; `+ ("x")` too
+        for pattern in (self.HEADER, self.LITERAL):
+            for m in (*pattern.finditer(text), *(pattern.finditer(joined) if joined != text else ())):
+                if m.group(1).lower() != "digest" and self._credential(m.group(1).lower(), m.group(2)):
+                    return m
+        for m in (*self.DIGEST.finditer(text), *(self.DIGEST.finditer(joined) if joined != text else ())):
+            if not re.fullmatch(r"(.)\1+", m.group(1)):  # all zeros (or one repeated digit) is a fixture sentinel
+                return m
+        return None
+
+    @staticmethod
+    def _credential(scheme: str, value: str) -> bool:
+        if placeholder_only(value):
+            return False
+        if scheme == "basic":
+            try:
+                raw = base64.b64decode(value + "=" * (-len(value) % 4), validate=True)
+            except ValueError:
+                raw = b""
+            try:
+                decoded = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                decoded = raw.decode("latin-1")  # how requests encodes a non-ASCII user:password
+            if ":" in decoded:  # user:password (the user may be empty: the token sits in the password field)
+                password = decoded.split(":", 1)[1]
+                if decoded in BASIC_AUTH_EXAMPLES:  # the RFC examples reused in every tutorial
+                    return False
+                return bool(password) and not placeholder_only(password)
+        return len(value) >= 16 and bool(re.search(r"[A-Za-z]", value)) and bool(re.search(r"[0-9]", value))
+
+
+AUTH_HEADER = AuthorizationHeader()
 
 
 # Source files (and Terraform/HCL, where `local.app_api_key` is a reference) hold expressions on the right of
@@ -470,10 +815,67 @@ CREDENTIAL_PARAM_RE = re.compile(
 METADATA_SUFFIXES = frozenset((
     "EXPIRY EXPIRES EXPIRE EXPIRATION TTL LIFETIME TIMEOUT SECONDS MINUTES HOURS DAYS FILE PATH DIR DIRECTORY LENGTH MIN MAX "
     "REQUIREMENTS POLICY RULES PATTERN REGEX STRENGTH URL URI ENDPOINT HEADER PREFIX NAME TYPE FORMAT ALGORITHM ALG COUNT "
-    "ATTEMPTS RETRIES ENABLED DISABLED REQUIRED LOCATION SOURCE PROVIDER SCOPE SCOPES AUDIENCE ISSUER RE RX REGEXP").split())
+    "ATTEMPTS RETRIES ENABLED DISABLED REQUIRED LOCATION SOURCE PROVIDER SCOPE SCOPES AUDIENCE ISSUER RE RX REGEXP "
+    "ID").split())  # KMS_KEY_ID, SECRET_ID: a resource identifier
 
 
 CREDENTIAL_WORDS = frozenset("KEY SECRET TOKEN PASSWORD PASSWD PWD PASS PASSPHRASE".split())
+# JWT_PUBLIC_KEY, ssh_pubkey: public material by name (a private key stored there is still caught by its armor block)
+PUBLIC_KEY_NAME_RE = re.compile(r"(?i)(?:public[_\-.]?key|pub[_\-.]?key)$")
+OPENSSH_PUBLIC_RE = re.compile(r"(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-nistp\d+|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) AAAA")
+
+
+def public_key_value(value: str) -> bool:
+    """The value really is public-key material, not just stored under a public-sounding name: an OpenSSH public-key
+    line, or base64 DER whose outer SEQUENCE opens with another SEQUENCE (SubjectPublicKeyInfo: algorithm, then the
+    key). A private key (PKCS#1, PKCS#8, SEC1) opens with an INTEGER version instead, so it is never exempt."""
+    v = value.strip().strip("'\"`")
+    if OPENSSH_PUBLIC_RE.match(v):
+        return True
+    if re.fullmatch(r"[A-Za-z0-9_\-]{86,88}={0,2}", v):  # base64url: a VAPID / WebCrypto raw P-256 public point
+        try:
+            point = base64.urlsafe_b64decode(v + "=" * (-len(v) % 4))
+        except ValueError:
+            point = b""
+        if len(point) == 65 and point[0] == 0x04:  # uncompressed point; a private scalar is 32 bytes
+            return True
+    try:
+        der = base64.b64decode(v + "=" * (-len(v) % 4), validate=True)
+    except ValueError:
+        return False
+    return spki_shaped(der)
+
+
+def der_header(der: bytes, i: int) -> tuple[int, int] | None:
+    """(content length, content start) of the DER element at i, or None when it doesn't parse."""
+    if i + 1 >= len(der):
+        return None
+    first = der[i + 1]
+    if first < 0x80:
+        return first, i + 2
+    n = first & 0x7F
+    if not 1 <= n <= 4 or i + 2 + n > len(der):
+        return None
+    return int.from_bytes(der[i + 2:i + 2 + n], "big"), i + 2 + n
+
+
+def spki_shaped(der: bytes) -> bool:
+    """SubjectPublicKeyInfo: SEQUENCE { algorithm SEQUENCE, subjectPublicKey BIT STRING }, filling the outer SEQUENCE
+    exactly. A private key opens with an INTEGER, and EncryptedPrivateKeyInfo follows its algorithm with an OCTET
+    STRING, so neither passes."""
+    if not der or der[0] != 0x30:
+        return False
+    outer = der_header(der, 0)
+    if not outer or outer[1] + outer[0] != len(der) or outer[1] >= len(der) or der[outer[1]] != 0x30:
+        return False
+    alg = der_header(der, outer[1])
+    if not alg:
+        return False
+    key_at = alg[1] + alg[0]
+    if key_at >= len(der) or der[key_at] != 0x03:
+        return False
+    key = der_header(der, key_at)
+    return bool(key) and key[1] + key[0] == len(der)
 
 
 def metadata_name(tail: str) -> bool:
@@ -567,7 +969,44 @@ FSTRING_REF_RE = re.compile(
     r"(?:[\-_.:/@]*\{[A-Za-z_][A-Za-z0-9_.]*"
     r"(?:\[" + FARG + r"\]|\((?:" + FARG + r"(?:," + FNAME + r")*)?\))*"
     r"(?:![rsa])?(?::[A-Za-z0-9_.\-<>^=+,#%]*)?\})+[\-_.:/@]*")
-USERINFO_RE = re.compile(r"(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*://[^/@\s:]*:(?P<v>[^/@\s]+)@")  # scheme://user:password@
+URL_USER_RE = re.compile(r"(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*://([^/@\s:]*):")
+URL_PASSWORD_LIMIT = 600
+
+
+def url_passwords(text: str):
+    """Every reading of a `scheme://user:password@host` URL's password: (user, password, host). From the `:` the scan
+    runs to whitespace, `/`, `?` or `#` outside `{...}` braces (or a line end, or 600 characters), and each `@` it
+    passes ends one candidate, so a password holding `@`, `{` or a quote, or an interpolation holding `@`, is read
+    every way it could be; the caller flags the URL if any reading is a literal. "Outside braces" is judged two ways,
+    counting every brace and counting only braces outside quotes inside a group (`{getenv('X', 'a}b') }`), and the
+    scan stops only where both say so: reading too far only adds candidates, stopping early loses one. Linear: one
+    bounded pass per URL."""
+    for m in URL_USER_RE.finditer(text):
+        start, raw, depth, quote, escaped = m.end(), 0, 0, "", False
+        for i in range(start, min(len(text), start + URL_PASSWORD_LIMIT)):
+            ch = text[i]
+            if ch == "\n" or (raw == depth == 0 and (ch.isspace() or ch in "/?#")):
+                break
+            if ch == "{":
+                raw += 1
+            elif ch == "}":
+                raw = max(0, raw - 1)
+            if escaped:
+                escaped = False
+            elif quote:
+                escaped, quote = ch == "\\", "" if ch == quote else quote
+            elif depth and ch in "'\"`":
+                quote = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth = max(0, depth - 1)
+            if ch == "@" and i > start:
+                yield m.group(1), text[start:i], URL_HOST_RE.match(text, i + 1).group()
+
+
+# a JS template lookup: ${process.env.DB_PASSWORD}, ${config["db"].password}; a `??` / `||` fallback is not one
+JS_MEMBER_REF_RE = re.compile(r"""\$\{[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[(?:'[^'\n]*'|"[^"\n]*"|\d+)\])*\}""")
 GENERIC_PARAMS = frozenset("key token auth sig signature".split())  # too common to be a credential on length alone
 CREDENTIAL_PREFIX_WORDS = frozenset((
     "secret private access api auth authorization client password passwd pwd credential credentials bearer jwt session signing "
@@ -675,9 +1114,9 @@ def embedded_credential(value: str, fstring: bool = False) -> bool:
         if generic and not (SECRET_SHAPED_RUN_RE.search(secret) or len(secret) >= 24):
             continue
         return True
-    for m in USERINFO_RE.finditer(value):
-        secret = m.group("v")
-        if not (is_reference(secret, '"') or placeholder_only(secret) or (fstring and is_fstring_reference(secret))):
+    for _, secret, _ in url_passwords(value):
+        if not (is_reference(secret, '"') or placeholder_only(secret) or (fstring and is_fstring_reference(secret))
+                or JS_MEMBER_REF_RE.fullmatch(secret)):
             return True
     return False
 
@@ -952,6 +1391,11 @@ class EnvAssignment:
     QUOTED = re.compile(
         r"(?P<pfx>[rRbBuUfF]{1,2})?(?:(?P<q3>\"\"\"|''')(?P<v3>(?:[^\s\\]|\\.){0,512}?)(?P=q3)"
         r"|(?P<q>[\"'`])(?P<v>(?:[^\s\\]|\\.){0,512}?)(?P=q))")
+    # Config and env files only: a quoted value may be a spaced passphrase (`"correct horse battery staple"`), every
+    # word of it a plain word (no `$`, brackets or quotes, so `"$(cat f) x"` is not one) and the whole not prose. In
+    # source files a quote can open one string and close another, so the quoted-assignment rule covers them instead.
+    QUOTED_SPACED = re.compile(r"(?P<q>[\"'])(?P<v>[^\s\"'\\]+(?:[ \t][^\s\"'\\]+){1,15})(?P=q)")
+    SPACED_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-+/=.!@#%^&*~]*")
     UNQUOTED = re.compile(r"[^\s'\"#;]{0,512}")
     SLASHY = re.compile(r"/([^\s/]{12,})/|\$/(\S{12,}?)/\$")  # Groovy slashy / dollar-slashy string literals
     STRICT = re.compile(r"(?=[A-Za-z0-9_\-+/]*[0-9])[A-Za-z0-9_\-+/]{16,}")
@@ -973,12 +1417,20 @@ class EnvAssignment:
         if not tail:
             return False
         metadata = metadata_name(tail.group())
+        public_name = bool(PUBLIC_KEY_NAME_RE.search(name))
         if colon and code:  # `NAME_KEY: str = "value"`: the annotation is not the value
             annotation = self.ANNOTATION.match(text, pos)
             if annotation:
                 pos = annotation.end()
         literal = fstring = False
         quoted = self.QUOTED.match(text, pos)
+        if not quoted and not code and not metadata:
+            spaced = self.QUOTED_SPACED.match(text, pos)
+            words = spaced.group("v").split() if spaced else []
+            if (spaced and all(self.SPACED_WORD.fullmatch(w) for w in words) and not prose_like(spaced.group("v"))
+                    and not spaced_descriptor(name)):
+                value = spaced.group("v")
+                return len(value) >= 12 and not exempt_value(value, spaced.group("q"), code)
         slashy = self.SLASHY.match(text, pos) if code and not quoted else None
         if slashy and REGEX_LIKE_RE.search(slashy.group(1) or slashy.group(2)):
             slashy = None  # a regex literal, not a string
@@ -1007,6 +1459,8 @@ class EnvAssignment:
             return False
         if name in ("PWD", "OLDPWD") and WORKDIR_VALUE_RE.fullmatch(value):  # the shell's working directory, not a password
             return False
+        if public_name and public_key_value(value):  # JWT_PUBLIC_KEY = <SubjectPublicKeyInfo>: distributable
+            return False
         if metadata:  # a setting about a credential: only a credential embedded in its value counts
             return embedded_credential(value, fstring) or (
                 code and not literal and any(embedded_credential(lit[0], lit[2]) for lit in nested_literals(text, pos)))
@@ -1034,8 +1488,9 @@ ENV_ASSIGNMENT = EnvAssignment()
 # Order matters: the first pattern that matches a line names it, so Anthropic keys (which the OpenAI pattern
 # would also match) come first. Not covered: unquoted values in YAML/INI-style files (long identifiers would
 # false-positive); `.env`-style `NAME_KEY=value` lines and quoted assignments are. The quoted-assignment
-# pattern only accepts values made of letters, digits and _-+/=. (passwords with other punctuation are not
-# matched: widening it would flag URLs and paths).
+# pattern only accepts values made of letters, digits, _-+/=. and single spaces (passwords with other punctuation are not
+# matched: widening it would flag URLs and paths). A spaced value that holds a common word (`PROSE_WORDS`: the, use,
+# set...) or ends in sentence punctuation reads as prose and is not flagged, so `"use the force luke"` passes.
 SECRET_PATTERNS = [
     ("Anthropic API key", re.compile(r"sk-ant-[A-Za-z0-9_\-]{20,}")),
     ("OpenAI API key", re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-)?[A-Za-z0-9_\-]{32,}")),
@@ -1045,12 +1500,41 @@ SECRET_PATTERNS = [
     ("Slack token", re.compile(r"(?<![A-Za-z0-9])(?:xox[abprs]-|xapp-|xoxe(?:\.xox[bp])?-)[A-Za-z0-9-]{10,}")),
     ("Google API key", re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_\-]{35}\b")),
     ("Stripe live key", re.compile(r"(?<![A-Za-z0-9])[sr]k_live_[0-9a-zA-Z]{24,}")),
+    # any casing (the Azure SDKs upper-case property names); a key of one repeated character (AAAA...=) is a fixture
+    ("Azure connection-string key", re.compile(
+        r"(?<![A-Za-z0-9])(?i:AccountKey|SharedAccessKey)=(?!([A-Za-z0-9+/])\1+={0,2}(?![A-Za-z0-9+/=]))[A-Za-z0-9+/]{30,}={0,2}")),
+    ("Authorization header credential", AUTH_HEADER),
     ("Hardcoded credential", AssignedCredential()),
     ("Env-style credential", ENV_ASSIGNMENT),
+    ("Credential in a URL", UrlCredential()),  # after the name-based rules, so a named setting keeps its finding name
 ]
 # PEM bodies are 64-character base64 lines; a hunk that edits the middle of a key file has no BEGIN line.
 KEY_FILE_RE = re.compile(r"(?:\.pem|\.key|\.p12|\.pfx|\.ppk|\.asc|\.pgp)$|(?:^|/)id_(?:rsa|dsa|ecdsa|ed25519)$", re.I)
 BASE64_LINE_RE = re.compile(r"[A-Za-z0-9+/]{60,}={0,2}")
+# Known limit: without its armor line, wrapped base64 data (a binary, image or font fixture at 64 columns) looks the
+# same as a key body and is refused too; `exclude_paths` leaves such a fixture file out.
+# A full PEM/armor body line is exactly 64 base64 characters. In any file, one that mixes upper case, lower case and
+# digits is key material even when its BEGIN line is outside the hunk (a YAML block scalar or a triple-quoted string
+# more than three lines in); a line inside a visible CERTIFICATE / PUBLIC KEY block is public, not a secret.
+PEM_BODY_RE = re.compile(  # 64 columns (PEM) or 70 (OpenSSH private keys)
+    r"(?=[A-Za-z0-9+/]*[A-Z])(?=[A-Za-z0-9+/]*[a-z])(?=[A-Za-z0-9+/]*[0-9])(?:[A-Za-z0-9+/]{64}|[A-Za-z0-9+/]{70})")
+PUBLIC_BLOCK_RE = re.compile(r"-----BEGIN (?:[A-Z]+ )*(?:CERTIFICATE|PUBLIC KEY)(?: BLOCK)?-----")
+PEM_BODY_NAME = "Key material line (its BEGIN line is outside the diff)"
+PUBLIC_END_RE = re.compile(r"-----END (?:[A-Z]+ )*(?:CERTIFICATE|PUBLIC KEY)(?: BLOCK)?-----")
+PEM_TAIL_RE = re.compile(r"[A-Za-z0-9+/]{1,69}={0,2}")  # the shorter last line of a PEM / OpenSSH body
+
+
+def pem_tail_line(text: str) -> bool:
+    core = text.strip().rstrip(",").strip("'\"")
+    core = core[:-2] if core.endswith("\\n") else core
+    return bool(PEM_TAIL_RE.fullmatch(core.strip("'\"")))
+
+
+def pem_body_line(text: str) -> bool:
+    """A line that is, after indentation, quotes, a trailing comma and a `\\n` escape, one full PEM body line."""
+    core = text.strip().rstrip(",").strip("'\"")
+    core = core[:-2] if core.endswith("\\n") else core
+    return bool(PEM_BODY_RE.fullmatch(core.strip("'\"")))
 Finding = tuple[str, "int | None", str]
 
 
@@ -1065,6 +1549,13 @@ def comment_markers(path: str) -> str:
     if SLASH_COMMENT_RE.search(path):
         return "//"
     return "#//" if path.lower().endswith((".php", ".tf", ".tfvars", ".hcl")) else "#"
+
+
+def comment_only(line: str, markers: str = "#") -> bool:
+    """A blank line, or one that holds only a comment in the file's language."""
+    stripped = line.strip()
+    return (not stripped or ("#" in markers and stripped.startswith("#"))
+            or ("//" in markers and stripped.startswith("//")))
 
 
 def strip_source_comment(line: str, markers: str = "#") -> str:
@@ -1189,13 +1680,15 @@ def file_secret(path: str, text: str, code: bool | None = None) -> str | None:
     name = secret_name(text, code=bool(CODE_FILE_RE.search(path)) if code is None else code)
     if not name and KEY_FILE_RE.search(path) and BASE64_LINE_RE.fullmatch(text.strip()):
         name = "Key material in a key file"
+    if not name and code is None and pem_body_line(text):
+        name = PEM_BODY_NAME
     return name
 
 
 PATH_LABEL = "a file path or header line in the diff"
 
 
-def scan_for_secrets(raw_diff: str, texts=()) -> list[Finding]:
+def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str]" = frozenset()) -> list[Finding]:
     """[(where, line, pattern name)] for every sent line that looks like a credential.
 
     `texts` are extra (label, text) strings that also go into the request (PR title, description, each branch
@@ -1218,20 +1711,51 @@ def scan_for_secrets(raw_diff: str, texts=()) -> list[Finding]:
                 break
             prev_line = text_line
     for path, section in split_diff(raw_diff):
-        if is_excluded(path):
-            continue  # not sent (its name is scanned via `texts`, since the prompt lists omitted files)
-        path_name = secret_name(path)
+        if is_private(section, ignored) or is_excluded(path):
+            continue  # not sent (an excluded file's name is scanned via `texts`, since the prompt lists omitted files)
+        # A rename or copy across file types: each side's lines are judged by that side's own path (a removed
+        # `.env` line stays an env line after a rename to `config.py`), and a context line by both.
+        old_path, new_path = section_paths(section) or (path, path)
+        old_path, new_path = old_path or new_path or path, new_path or old_path or path
+        side_path = {"old": old_path, "new": new_path}
+        is_code = {side: bool(CODE_FILE_RE.search(side_path[side])) for side in ("old", "new")}
+        path_name = secret_name(old_path) or secret_name(new_path)
         where = PATH_LABEL if path_name else path
         if path_name and (PATH_LABEL, None, path_name) not in findings:
             findings.append((PATH_LABEL, None, path_name))  # the path is in every header line that is sent
         new_ln = None
-        markers = comment_markers(path)
-        sides, prev = {"old": MultiLine(markers), "new": MultiLine(markers)}, {"old": (None, None), "new": (None, None)}
+
+        def fresh_sides():
+            return ({side: MultiLine(comment_markers(side_path[side])) for side in ("old", "new")},
+                    {"old": (None, None), "new": (None, None)})
+
+        sides, prev = fresh_sides()
+        literal_run: dict[str, list[str]] = {"old": [], "new": []}  # a header spread over several literal lines
+        # Per diff side (a context line counts for both): inside a visible BEGIN CERTIFICATE / PUBLIC KEY block, and
+        # the run of consecutive full PEM body lines, held until it ends. Two or more are key material, one alone is
+        # more likely a hash, and a run that ends at a visible END CERTIFICATE / END PUBLIC KEY line is public.
+        public_block = {"old": False, "new": False}
+        pem_run: dict[str, list[Finding]] = {"old": [], "new": []}
+        emitted: set[int] = set()  # a context line sits in both sides' runs: report it once
+
+        def end_pem_run(side: str, ending: str | None) -> None:
+            run = pem_run[side]
+            if len(run) >= 2 and not (ending and PUBLIC_END_RE.search(ending)):
+                for finding in run:
+                    if id(finding) not in emitted:
+                        emitted.add(id(finding))
+                        findings.append(finding)
+            run.clear()
+
         for line in diff_lines(section):
             m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
             if m:
                 new_ln = int(m.group(1))
-                sides, prev = {"old": MultiLine(markers), "new": MultiLine(markers)}, {"old": (None, None), "new": (None, None)}
+                sides, prev = fresh_sides()
+                for side in ("old", "new"):
+                    literal_run[side] = []  # fragments from different places in the file never join
+                    public_block[side] = False
+                    end_pem_run(side, None)
                 name = file_secret(path, line, code=False)  # the hunk header's trailing function context is sent too
                 if name:
                     findings.append((where, None, name))
@@ -1248,24 +1772,51 @@ def scan_for_secrets(raw_diff: str, texts=()) -> list[Finding]:
             content = line[1:] if line[:1] in (" ", "+", "-") else line
             # a context line belongs to both sides of the hunk, a removed line to the old side, an added line to the new one
             touched = ("old",) if line.startswith("-") else ("new",) if line.startswith("+") else ("old", "new")
-            is_code = bool(CODE_FILE_RE.search(path))
-            extras = list(dict.fromkeys(extra for side in touched for extra in sides[side].feed(content)))
-            name = file_secret(path, content)
+            extras = [(side, extra) for side in touched for extra in sides[side].feed(content)]
+            for side in touched:
+                if PUBLIC_BLOCK_RE.search(content):
+                    public_block[side] = True
+                elif "-----END " in content:
+                    public_block[side] = False
+            name = next(filter(None, (file_secret(side_path[side], content) for side in touched)), None)
+            if name == PEM_BODY_NAME and all(public_block[side] for side in touched):
+                name = None
             for side in touched:  # a name on one line, its quoted value on the next (on the same side of the diff)
                 prev_content, prev_name = prev[side]
                 if not name and prev_content is not None and not prev_name:
-                    name = secret_name(prev_content + "\n" + content, code=is_code)
+                    name = secret_name(prev_content + "\n" + content, code=is_code[side])
             if not name:  # a block scalar, a triple-quoted string or a backslash-continued line spanning several lines
-                name = next(filter(None, (secret_name(extra, code=is_code) for extra in extras)), None)
+                name = next(filter(None, (secret_name(extra, code=is_code[side]) for side, extra in dict.fromkeys(extras))), None)
+            for side in touched:  # "Bearer " / "A1b2" / "C3d4" on three or more lines: one header
+                run = literal_run[side]
+                if run and comment_only(content, comment_markers(side_path[side])):
+                    continue  # a comment or blank line inside a literal sequence keeps the run open, unjoined
+                if run and LITERAL_CONTINUATION_RE.match(content):
+                    run.append(content)
+                    del run[:-12]
+                else:
+                    run[:] = [content]
+                joined_run = "\n".join(strip_source_comment(x, comment_markers(side_path[side])) for x in run)
+                if not name and len(run) >= 2 and AUTH_HEADER.search(joined_run):  # trailing comments cut first
+                    name = "Authorization header credential"
             for side in touched:
                 prev[side] = (content, name)
-            if line.startswith("-"):  # removed lines are sent to the API as well
-                if name:
-                    findings.append((f"{where} (removed line)", None, name))
-                continue
-            if name:  # added ("+") or context (" ") line
-                findings.append((where, new_ln, name))
-            new_ln += 1
+            removed = line.startswith("-")
+            finding = (f"{where} (removed line)", None, name) if removed else (where, new_ln, name)
+            if name == PEM_BODY_NAME:
+                for side in touched:
+                    if not public_block[side]:
+                        pem_run[side].append(finding)
+            else:
+                for side in touched:
+                    if not (pem_run[side] and not name and pem_tail_line(content)):  # a short last body line keeps it open
+                        end_pem_run(side, content)
+                if name:  # added, removed or context line: every one is sent to the API
+                    findings.append(finding)
+            if not removed:
+                new_ln += 1
+        for side in ("old", "new"):
+            end_pem_run(side, None)
     return findings
 
 
@@ -1282,11 +1833,81 @@ def secret_notice(findings: list[Finding]) -> str:
         "Added, removed and unchanged context lines are all sent in a review, so all of them are scanned.\n\n"
         + "\n".join(lines)
         + "\n\nThese values are already in this PR on GitHub, so rotate them even if you remove them from the diff. "
-        "If they are false positives (fixtures, placeholders), re-run with `/review scan=off` to send it anyway."
+        "If they are false positives (fixtures, placeholders), re-run with `/review scan=off` to send it anyway, or "
+        "add the file to `exclude_paths` in `.github/review/config.json` to leave just that file out of every review."
     )
 
 
 # ---------------------------------------------------------------------- main
+
+
+DIFF_TOO_LARGE_RE = re.compile(r"\bHTTP 406\b|exceeded the maximum number of (?:lines|files)|too_large", re.I)
+
+
+def quote_git(path: str) -> str:
+    """Git's C-style quoting (the inverse of unquote_git), applied to every path so a rebuilt header always parses."""
+    out = []
+    for byte in path.encode("utf-8"):
+        ch = chr(byte)
+        if ch in '"\\':
+            out.append("\\" + ch)
+        elif 32 <= byte < 127:
+            out.append(ch)
+        else:
+            out.append(f"\\{byte:03o}")
+    return '"' + "".join(out) + '"'
+
+
+def files_api_diff(repo: str, pr: str) -> tuple[str, int]:
+    """A unified diff rebuilt from the paginated per-file patches (`pulls/N/files`), for a PR whose full diff GitHub
+    refuses (over 20,000 lines). Returns (diff, files GitHub sent no patch for: binary or too large)."""
+    pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo or '{owner}/{repo}'}/pulls/{pr}/files") or "[]")
+    parts, missing = [], 0
+    for f in (f for page in pages for f in page):
+        new, status = f["filename"], f.get("status", "modified")
+        old = f.get("previous_filename") or new
+        part = f"diff --git {quote_git('a/' + old)} {quote_git('b/' + new)}\n"
+        if status in ("renamed", "copied") and old != new:
+            verb = "rename" if status == "renamed" else "copy"
+            part += f"{verb} from {quote_git(old)}\n{verb} to {quote_git(new)}\n"
+        patch = f.get("patch")
+        if patch is None:
+            missing += 0 if status in ("renamed", "copied") and not f.get("changes") else 1  # a pure rename has none
+        else:
+            part += f"--- {'/dev/null' if status == 'added' else quote_git('a/' + old)}\n"
+            part += f"+++ {'/dev/null' if status == 'removed' else quote_git('b/' + new)}\n"
+            part += patch if patch.endswith("\n") else patch + "\n"
+        parts.append(part)
+    return "".join(parts), missing
+
+
+def fetch_diff(repo: str, pr: str, repo_flag: list) -> tuple[str, str]:
+    """(raw diff, warning). Falls back to the per-file patches when GitHub won't serve the whole diff."""
+    try:
+        return gh("pr", "diff", pr, *repo_flag), ""
+    except RuntimeError as e:
+        if not DIFF_TOO_LARGE_RE.search(str(e)):
+            raise
+    raw, missing = files_api_diff(repo, pr)
+    warning = "GitHub would not return this PR's full diff (over its size limit), so it was rebuilt from per-file patches."
+    if missing:
+        warning += f" {missing} file(s) had no patch from GitHub (binary or too large) and were NOT reviewed."
+    return raw, warning
+
+
+def commenter_can_write(repo: str, author: str) -> bool | None:
+    """True when the commenter has real write access (admin, maintain or write) to the repository, False when GitHub
+    says they don't, None when GitHub couldn't be asked (the caller fails closed but says so). The workflow's
+    author_association check also admits read-only collaborators and organization members, and each review spends
+    API credits."""
+    try:
+        perm = json.loads(gh("api", f"repos/{repo}/collaborators/{author}/permission"))
+    except Exception as e:  # noqa: BLE001 - fail closed
+        print(f"::warning::Could not check {author}'s repository permission: {e}", file=sys.stderr)
+        return None
+    # `permission` is the base level (admin / write / read / none) even for a custom role, whose `role_name` is
+    # its own name; maintain counts as write there
+    return perm.get("permission") in ("admin", "write") or perm.get("role_name") in WRITE_ROLES
 
 
 def run_review(args: argparse.Namespace) -> int:
@@ -1301,31 +1922,77 @@ def run_review(args: argparse.Namespace) -> int:
         return 2
     repo_flag = ["--repo", repo] if repo else []
 
+    # Only someone with real write access may spend the key (in Actions; a local run uses your own gh login).
+    # The workflow always posts; a `--no-post` step added to it would skip this gate.
+    # The repository owner always has admin, so an owner's comment skips the API check: a token that can't read
+    # permissions must not lock the owner out.
+    author = os.environ.get("COMMENT_AUTHOR", "")
+    owner = os.environ.get("COMMENT_ASSOCIATION", "") == "OWNER"
+    if post and os.environ.get("GITHUB_ACTIONS") == "true" and not owner:
+        allowed = commenter_can_write(repo, author) if author else False
+        if allowed is None:  # a broken lookup must not look like "no access": say so on the PR
+            post_review_comment(repo, pr, USAGE_MARKER, "Couldn't check the commenter's repository permission (the "
+                                "GitHub API call failed; see the workflow log), so nothing was sent. Re-run `/review`.",
+                                collapse_previous=False)
+        if not allowed:
+            print(f"`{author or 'unknown'}` lacks write access to {repo} (or it couldn't be checked); not reviewing.",
+                  file=sys.stderr)
+            react(repo, comment_id, "confused")
+            return 1
+
     try:
         opts, note = parse_comment(body)
     except UsageError as e:
         text = f"Couldn't run the review: {e}\n\n{usage_text()}"
         print(text)
         if post:
-            post_review_comment(repo, pr, "<!-- claude-review:usage -->", text)  # collapses only older usage notices
+            post_review_comment(repo, pr, USAGE_MARKER, text)  # collapses only older usage notices
             react(repo, comment_id, "confused")
         return 1
 
     # The 👀 acknowledgement is added by the workflow's first step, not here.
 
     usages: list = []  # completed attempts; read by the timeout handler
+    model_called = False
     marker = f"<!-- claude-review:{opts['model_key']}:{opts['focus']} -->"
+    reviewed_head = ""
+
+    def current_head() -> str:
+        return json.loads(gh("pr", "view", pr, *repo_flag, "--json", "headRefOid")).get("headRefOid") or ""
+
     try:
-        meta = json.loads(gh("pr", "view", pr, *repo_flag, "--json",
-                             "title,body,baseRefName,headRefName,additions,deletions,changedFiles"))
-        raw_diff = gh("pr", "diff", pr, *repo_flag)
-        diff, skipped = build_diff(raw_diff)
+        # The deadline covers the GitHub calls too, so a stalled one still ends in a posted failure notice.
+        arm_deadline(max(1, int(deadline - (time.monotonic() - started))))
+        # gh pr diff takes no commit, so the head is read before and after it: a push in between means the diff
+        # may mix two revisions. Read again once; a PR still moving is not reviewed.
+        for _ in range(2):
+            meta = json.loads(gh("pr", "view", pr, *repo_flag, "--json",
+                                 "title,body,baseRefName,headRefName,headRefOid,additions,deletions,changedFiles"))
+            raw_diff, diff_warning = fetch_diff(repo, pr, repo_flag)
+            reviewed_head = meta.get("headRefOid") or ""
+            if not reviewed_head or current_head() == reviewed_head:
+                break
+        else:
+            msg = "The PR's head commit changed while its diff was being read. Nothing was sent; re-run `/review`."
+            print(msg)
+            if post:
+                post_review_comment(repo, pr, marker, msg, collapse_previous=False)
+                react(repo, comment_id, "confused")
+            return 1
+        ignored = ignored_paths(raw_diff, repo, meta["baseRefName"]) if repo else ignored_paths(raw_diff)
+        diff, skipped = build_diff(raw_diff, ignored)
         # GitHub caps PR diffs (300 files); a short diff must not pass as a complete one.
         files_seen = len(split_diff(raw_diff))
-        incomplete = ""
+        incomplete = diff_warning
         if files_seen < meta["changedFiles"]:
-            incomplete = (f"Only {files_seen} of {meta['changedFiles']} changed files were available from GitHub "
-                          "(PR diff limit). Files beyond the limit were NOT reviewed.")
+            incomplete = (f"{incomplete} " if incomplete else "") + (
+                f"Only {files_seen} of {meta['changedFiles']} changed files were available from GitHub "
+                "(PR diff limit). Files beyond the limit were NOT reviewed.")
+        withheld = skipped.count(PRIVATE_LABEL)
+        if withheld:  # tell the maintainer, not just the model, that part of the PR went unreviewed
+            incomplete = (f"{incomplete} " if incomplete else "") + (
+                f"{withheld} file(s) were withheld as private (`private_paths`, a force-added gitignored file, or an "
+                "unreadable path) and were NOT reviewed.")
         if len(diff) > CONFIG["limits"]["max_diff_chars"]:
             msg = (f"This diff is {len(diff):,} characters after exclusions, over the "
                    f"{CONFIG['limits']['max_diff_chars']:,} limit. Nothing was sent to the API. "
@@ -1341,7 +2008,7 @@ def run_review(args: argparse.Namespace) -> int:
                 ("PR title", meta["title"]), ("PR description", meta["body"] or ""),
                 ("branch name", meta["headRefName"]), ("branch name", meta["baseRefName"]),
                 ("review comment note", note),
-                *[(PATH_LABEL, omitted) for omitted in skipped]])
+                *[(PATH_LABEL, omitted) for omitted in skipped]], ignored)
             if findings:
                 notice = secret_notice(findings)
                 print(notice)
@@ -1375,7 +2042,7 @@ def run_review(args: argparse.Namespace) -> int:
 
         client = anthropic.Anthropic()
         effort = opts["effort"]
-        arm_deadline(max(1, int(deadline - (time.monotonic() - started))))
+        model_called = True
         msg, request_id = call_model(client, opts, effort, system, user)
         usages.append(msg.usage)
         text = "".join(b.text for b in msg.content if b.type == "text").strip()
@@ -1383,7 +2050,7 @@ def run_review(args: argparse.Namespace) -> int:
         # Safety net: thinking ate the whole budget and nothing was written. Retry once one
         # effort level lower so a review always lands; both attempts' cost is reported.
         retried_from = None
-        lower = lower_effort(effort)
+        lower = lower_effort(effort, opts["model_id"])
         time_left = deadline - (time.monotonic() - started)
         # An explicit max_tokens= is the caller capping spend, so it is never doubled by a retry.
         if (msg.stop_reason == "max_tokens" and not text and lower and opts["explicit_max"] is None
@@ -1415,7 +2082,8 @@ def run_review(args: argparse.Namespace) -> int:
         cost = f" · ~${usd:.3f}" if usd is not None else ""
         tokens_in, tokens_out = sum(u.input_tokens for u in usages), sum(u.output_tokens for u in usages)
         scan_note = "" if opts["scan"] else "**scan off** (not checked for credentials) · "
-        footer = (f"\n\n---\n<sub>`{opts['model_id']}` · effort `{effort}` · focus `{opts['focus']}` · {scan_note}"
+        head_note = f"head `{reviewed_head[:7]}` · " if reviewed_head else ""
+        footer = (f"{FOOTER_START}`{opts['model_id']}` · effort `{effort}` · focus `{opts['focus']}` · {scan_note}{head_note}"
                   f"{tokens_in:,} in / {tokens_out:,} out{cost} · "
                   f"stop `{msg.stop_reason}` · `{request_id}` · re-run with `/review` for a fresh review; this one is then collapsed</sub>")
         warning = f"> :warning: **{incomplete}**\n\n" if incomplete else ""
@@ -1431,19 +2099,34 @@ def run_review(args: argparse.Namespace) -> int:
                     outcome = "was cut off partway" if produced else "did not produce a review either"
                 retry_note = (f"> :information_source: Effort `{retried_from}` used its entire output budget, and the "
                               f"automatic retry at `{effort}` {outcome}.\n\n")
-        review = warning + retry_note + text + footer
+        stale = ""
+        if reviewed_head:  # a push while the model ran: say which commit this review covers
+            try:
+                now = current_head()
+            except Exception as e:  # noqa: BLE001 - the review is still worth posting
+                print(f"::warning::Could not re-read the PR head before posting: {e}", file=sys.stderr)
+                now = ""
+            if now and now != reviewed_head:
+                stale = (f"> :warning: **This review covers `{reviewed_head[:7]}`; the PR has moved on to `{now[:7]}` "
+                         "since.** Re-run `/review` for the new head.\n\n")
+        review = stale + warning + retry_note + text + footer
         print(review)
         if post:
-            post_review_comment(repo, pr, marker, review, also_collapse=(SCAN_MARKER,))
+            post_review_comment(repo, pr, marker, review, also_collapse=(SCAN_MARKER, USAGE_MARKER))
             react(repo, comment_id, "rocket")
         return 0
 
     except ReviewTimeout:
         spent = estimate_cost(opts["prices"], usages)
-        err = (f"The review timed out after {CONFIG['limits']['deadline_seconds'] // 60} minutes. Tokens the "
-               "in-flight request had generated are still billed"
+        err = (f"The review timed out after {CONFIG['limits']['deadline_seconds'] // 60} minutes."
+               + (" Tokens the in-flight request had generated are still billed" if model_called else
+                  " No request had reached the model yet")
                + (f", on top of ~${spent:.3f} for the attempt(s) that completed" if usages and spent is not None else "")
-               + ". Re-run with a lower `effort=` or a smaller `max_tokens=`.")
+               + (f", on top of {len(usages)} completed attempt(s) ({sum(u.input_tokens for u in usages):,} in / "
+                  f"{sum(u.output_tokens for u in usages):,} out tokens; no price table for `{opts['model_id']}`)"
+                  if usages and spent is None else "")
+               + (". Re-run with a lower `effort=` or a smaller `max_tokens=`." if model_called else
+                  ": the GitHub or git calls before it stalled. Re-run `/review`."))
     except anthropic.RateLimitError:
         err = "Anthropic rate limit hit. Try again in a minute."
     except anthropic.AuthenticationError:
@@ -1456,7 +2139,8 @@ def run_review(args: argparse.Namespace) -> int:
         err = "Could not reach the Anthropic API."
     except Exception as e:  # noqa: BLE001 - surface anything else without leaking env
         err = f"Review failed: {type(e).__name__}: {str(e)[:300]}"
-    disarm_deadline()
+    finally:
+        disarm_deadline()  # every early return inside the try ran with the deadline armed
     print(err, file=sys.stderr)
     if post:
         try:  # reporting the failure must never mask it

@@ -11,24 +11,18 @@ permissions:
   pull-requests: write # comments on a PR require this, not just issues: write
   issues: write # reactions on the trigger comment
 
-# Serialize reviews per PR. queue: max keeps every pending run (up to 100)
-# instead of the default of replacing all but the newest pending one.
-concurrency:
-  group: claude-review-${{ github.event.issue.number }}
-  queue: max
-
 jobs:
-  review:
-    # PR comments only, starting with /review, from the owner or a collaborator.
+  # Its own job, outside the review queue: the 👀 lands within seconds even while an earlier review of this PR
+  # is still running. The script adds 🚀 or 😕 at the end.
+  acknowledge:
+    # keep this `if:` identical to the review job's (a test checks it)
     if: >-
       github.event.issue.pull_request &&
       startsWith(github.event.comment.body, '/review') &&
       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
     runs-on: ubuntu-latest
-    timeout-minutes: 45 # above limits.deadline_seconds (40 min) so the script reports a timeout first
+    timeout-minutes: 2
     steps:
-      # First step on purpose: the 👀 lands within seconds, before the slower
-      # checkout / Python setup / pip install. The script adds 🚀 or 😕 at the end.
       - name: Acknowledge with 👀
         env:
           GH_TOKEN: ${{ github.token }}
@@ -37,6 +31,22 @@ jobs:
         run: |
           gh api -X POST "repos/$REPO/issues/comments/$COMMENT_ID/reactions" -f content=eyes --silent \
             || echo "::warning::Could not add the 👀 reaction (check the workflow permissions)"
+
+  review:
+    # PR comments only, starting with /review, from the owner or a collaborator (the script then checks real
+    # write access before spending the key).
+    if: >-
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/review') &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    # Serialize reviews per PR. queue: max keeps every pending run (up to 100)
+    # instead of the default of replacing all but the newest pending one.
+    concurrency:
+      group: claude-review-${{ github.event.issue.number }}
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 45 # above limits.deadline_seconds (35 min) so the script reports a timeout first
+    steps:
 
       # issue_comment checks out the default branch, never the PR head, so a PR
       # cannot change the reviewer script or reach the API key.
@@ -60,4 +70,6 @@ jobs:
           PR_NUMBER: ${{ github.event.issue.number }}
           COMMENT_ID: ${{ github.event.comment.id }}
           COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }} # the script checks real write access
+          COMMENT_ASSOCIATION: ${{ github.event.comment.author_association }} # OWNER skips the check
         run: python .github/review/review.py
