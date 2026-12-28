@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextvars
 import fnmatch
 import json
 import os
@@ -958,8 +959,9 @@ POWERSHELL_REF_RE = re.compile(r"\$(?:\{(?:env|script|global|local|using|private
                                r"|(?:env|script|global|local|using|private):[A-Za-z_]\w*)", re.I)
 # an unquoted PowerShell member or index lookup ($config.DatabasePassword, $cred.Password, $cfg['ApiKey']) whose member
 # names are plain words: `$My.Str0ngPassw0rd` is a variable plus literal text in bash, so it stays a candidate
-PS_WORDS = r"(?:[A-Z]?[a-z]+|[A-Z]+(?![a-z]))+\d{0,4}"  # api, Key, DatabasePassword2026; not Str0ngPassw0rd
-POWERSHELL_MEMBER_RE = re.compile(r"\$[A-Za-z_]\w*(?:\." + PS_WORDS + r"(?:_" + PS_WORDS + r")*"
+POWERSHELL_FILE_RE = re.compile(r"\.ps(?:m|d)?1$", re.I)
+IN_POWERSHELL = contextvars.ContextVar("in_powershell", default=False)  # set by secret_name for a .ps1/.psm1/.psd1 line
+POWERSHELL_MEMBER_RE = re.compile(r"\$[A-Za-z_]\w*(?:\.[A-Za-z_]\w*"
                                   r"|\[(?:'[A-Za-z_][A-Za-z0-9_ ]{0,60}'|\"[A-Za-z_][A-Za-z0-9_ ]{0,60}\"|\d{1,6})\]){1,8}")
 
 
@@ -970,7 +972,8 @@ def exempt_value(value: str, quote: str, code: bool = False) -> bool:
     `NAME_KEY=correct.horse.battery.staple` there are candidates."""
     return (is_reference(value, quote) or placeholder_only(value) or non_secret_literal(value)
             or (quote != "'" and bool(POWERSHELL_REF_RE.fullmatch(value)))  # single quotes never expand
-            or (not quote and bool(POWERSHELL_MEMBER_RE.fullmatch(value)))
+            # a member lookup evaluates only in PowerShell: `$My.WinterPassword2026` in YAML or bash is literal text
+            or (not quote and IN_POWERSHELL.get() and bool(POWERSHELL_MEMBER_RE.fullmatch(value)))
             or (bool(RESOURCE_REF_RE.fullmatch(value)) and not embedded_credential(value))
             or (code and not quote and bool(SCREAMING_RE.fullmatch(value) or member_path_like(value))))
 
@@ -1770,18 +1773,24 @@ class MultiLine:
         return extra
 
 
-def secret_name(text: str, code: bool = False) -> str | None:
-    """Name of the first credential pattern found in `text`, or None. `code=True`: a source-file line."""
-    for name, pattern in SECRET_PATTERNS:
-        if (pattern.search(text, code) if pattern is ENV_ASSIGNMENT else pattern.search(text)):
-            return name
-    return None
+def secret_name(text: str, code: bool = False, path: str = "") -> str | None:
+    """Name of the first credential pattern found in `text`, or None. `code=True`: a source-file line. `path`, when
+    given, lets language-specific rules apply (PowerShell member lookups)."""
+    token = IN_POWERSHELL.set(bool(POWERSHELL_FILE_RE.search(path)))
+    try:
+        for name, pattern in SECRET_PATTERNS:
+            if (pattern.search(text, code) if pattern is ENV_ASSIGNMENT else pattern.search(text)):
+                return name
+        return None
+    finally:
+        IN_POWERSHELL.reset(token)
 
 
 def file_secret(path: str, text: str, code: bool | None = None) -> str | None:
     """Credential name for a line of `path`. Content lines are judged by the file type; diff header and hunk header
     lines pass code=False (a path in a header is literal text, not an expression)."""
-    name = secret_name(text, code=bool(CODE_FILE_RE.search(path)) if code is None else code)
+    name = secret_name(text, code=bool(CODE_FILE_RE.search(path)) if code is None else code,
+                       path=path if code is None else "")
     if not name and KEY_FILE_RE.search(path) and BASE64_LINE_RE.fullmatch(text.strip()):
         name = "Key material in a key file"
     if not name and code is None and pem_body_line(text):
@@ -1888,9 +1897,10 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
             for side in touched:  # a name on one line, its quoted value on the next (on the same side of the diff)
                 prev_content, prev_name = prev[side]
                 if not name and prev_content is not None and not prev_name:
-                    name = secret_name(prev_content + "\n" + content, code=is_code[side])
+                    name = secret_name(prev_content + "\n" + content, code=is_code[side], path=side_path[side])
             if not name:  # a block scalar, a triple-quoted string or a backslash-continued line spanning several lines
-                name = next(filter(None, (secret_name(extra, code=is_code[side]) for side, extra in dict.fromkeys(extras))), None)
+                name = next(filter(None, (secret_name(extra, code=is_code[side], path=side_path[side])
+                                          for side, extra in dict.fromkeys(extras))), None)
             for side in touched:  # "Bearer " / "A1b2" / "C3d4" on three or more lines: one header
                 run = literal_run[side]
                 if run and comment_only(content, comment_markers(side_path[side])):
