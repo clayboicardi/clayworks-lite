@@ -1843,28 +1843,34 @@ def heredoc_delimiter(word: str) -> str:
     return "".join(out)
 
 
-def live_shell_prefix(prefix: str, shell: bool = True) -> bool:
-    """Whether shell text up to a `<<` leaves it live: no comment has started (`#` at the start or after whitespace)
-    and no quote is open in the innermost command, so `# use cat <<'EOF'` or `echo "cat <<'EOF'"` opens no heredoc
-    while `config="$(cat <<'EOF'` does. A backtick is a command substitution in a shell file and a code span (text)
-    in Markdown."""
+def live_shell_positions(text: str, stops, shell: bool = True) -> dict:
+    """For each index in `stops`, whether shell text up to it leaves a `<<` there live: no comment has started (`#` at
+    the start or after whitespace) and no quote is open in the innermost command, so `# use cat <<'EOF'` or
+    `echo "cat <<'EOF'"` opens no heredoc while `config="$(cat <<'EOF'` does. A backtick is a command substitution in a
+    shell file and a code span (text) in Markdown. One pass over the line, however many stops."""
+    wanted, live = sorted(set(stops)), {}
     frames = [["cmd", ""]]  # each nested command (`$(` or a shell backtick) with its own open quote
-    i = 0
-    while i < len(prefix):
-        ch = prefix[i]
+    i = k = 0
+    while k < len(wanted):
+        while k < len(wanted) and wanted[k] <= i:
+            live[wanted[k]] = frames[-1][1] == ""
+            k += 1
+        if i >= len(text) or k >= len(wanted):
+            break
+        ch = text[i]
         kind, q = frames[-1]
         if q == "'" or q == "span":
             if ch == ("'" if q == "'" else "`"):
                 frames[-1][1] = ""
-        elif ch == "\\":  # outside single quotes a backslash escapes the next character: `\$(` is text
+        elif ch == "\\":  # outside single quotes a backslash escapes the next character: `\\$(` is text
             i += 1
         elif q == '"':
             if ch == '"':
                 frames[-1][1] = ""
-            elif prefix.startswith("$(", i):
+            elif text.startswith("$(", i):
                 frames.append(["sub", ""])
                 i += 1
-        elif prefix.startswith("$(", i):
+        elif text.startswith("$(", i):
             frames.append(["sub", ""])
             i += 1
         elif ch == ")" and kind == "sub":
@@ -1878,10 +1884,16 @@ def live_shell_prefix(prefix: str, shell: bool = True) -> bool:
                 frames.append(["tick", ""])
         elif ch in "'\"":
             frames[-1][1] = ch
-        elif ch == "#" and (i == 0 or prefix[i - 1].isspace()):
-            return False
+        elif ch == "#" and (i == 0 or text[i - 1].isspace()):
+            live.update((w, False) for w in wanted[k:])  # a comment: nothing after it runs
+            break
         i += 1
-    return frames[-1][1] == ""
+    return live
+
+
+def live_shell_prefix(prefix: str, shell: bool = True) -> bool:
+    """Whether shell text up to its end leaves a `<<` there live (see live_shell_positions)."""
+    return live_shell_positions(prefix, [len(prefix)], shell)[len(prefix)]
 
 
 def secret_name(text: str, code: bool = False, path: str = "", literal: bool = False) -> str | None:
@@ -1969,8 +1981,11 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
         def lang_path(side: str) -> str:
             return "" if ps_here[side] else side_path[side]
 
-        def literal_body(side: str) -> bool:
-            return bool(ps_here[side] and ps_here[side][1])
+        def literal_body(side: str) -> bool:  # ("ps", literal, "") or ("sh", [[literal, delimiter, dash], ...])
+            state = ps_here[side]
+            if not state:
+                return False
+            return bool(state[1]) if state[0] == "ps" else bool(state[1][0][0])
 
         pem_run: dict[str, list[Finding]] = {"old": [], "new": []}
         emitted: set[int] = set()  # a context line sits in both sides' runs: report it once
@@ -2047,18 +2062,23 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
                 if state and state[0] == "ps":
                     if PS_HERE_END_RE.match(content):
                         ps_here[side] = None
-                elif state:  # a quoted heredoc ends at a line that IS its delimiter (`<<-` allows leading tabs, nothing else)
-                    if (content.lstrip("\t") if state[3] else content) == state[2]:
-                        ps_here[side] = None
+                elif state:  # each heredoc ends at a line that IS its delimiter (`<<-` allows leading tabs, nothing else)
+                    _, delimiter, dash = state[1][0]
+                    if (content.lstrip("\t") if dash else content) == delimiter:
+                        state[1].pop(0)  # `cat <<'ONE' <<'TWO'`: the next body follows
+                        if not state[1]:
+                            ps_here[side] = None
                 elif POWERSHELL_FILE_RE.search(side_path[side]) and PS_HERE_START_RE.search(content):
                     ps_here[side] = ("ps", content.rstrip().endswith("@'"), "")
                 elif not is_code[side]:  # shell, Markdown, config: `cout << 'x'` in source is no heredoc
-                    for opener in HEREDOC_WORD_RE.finditer(content):
-                        word = opener.group(2)
-                        if any(q in word for q in "'\"\\") and live_shell_prefix(content[:opener.start()],
-                                                                               shell=not side_path[side].endswith(".md")):
-                            ps_here[side] = ("sh", True, heredoc_delimiter(word), bool(opener.group(1)))
-                            break
+                    # every heredoc on the command, in order: bodies follow one after another; only quoted ones are literal
+                    shell = not side_path[side].endswith(".md")
+                    openers = list(HEREDOC_WORD_RE.finditer(content))
+                    live = live_shell_positions(content, [o.start() for o in openers], shell) if openers else {}
+                    queue = [[any(q in o.group(2) for q in "'\"\\"), heredoc_delimiter(o.group(2)), bool(o.group(1))]
+                             for o in openers if live[o.start()]]
+                    if any(literal for literal, _, _ in queue):
+                        ps_here[side] = ("sh", queue)
             removed = line.startswith("-")
             finding = (f"{where} (removed line)", None, name) if removed else (where, new_ln, name)
             if name == PEM_BODY_NAME:
