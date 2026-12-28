@@ -377,7 +377,7 @@ class SecretScanTests(unittest.TestCase):
     def test_credential_bearing_urls_and_slashy_secrets_are_not_exempt(self):
         tok = "Zx9Yw8Vu7Ts6Rq5Po4Nm3"
         for value in ("https://prod.internal/cb?api_" + "key=" + tok, "https://prod.internal/" + tok + "/callback.json",
-                      "https://x.org/a?token=abcdefghijklmnopqrstuvwxyz", "/srv/keys/" + tok + ".pem",
+                      "https://x.org/a?tok" + "en=abcdefghijklmnopqrstuvwxyz", "/srv/keys/" + tok + ".pem",
                       "https://prod.internal/aB3dE5fG7h/iJ9kL1mN3o/cb.json"):
             line = "API_" + 'KEY="' + value + '"'
             self.assertTrue(r.scan_for_secrets(diff_adding("app.js", line)), value)  # flagged by one rule or the other
@@ -402,7 +402,7 @@ class SecretScanTests(unittest.TestCase):
             self.assertFalse(r.non_secret_literal("https://auth.internal/cb?" + param + "=abcdefghijklmnopqrstuvwxyz"), param)
         # a long hostname with letters and digits is a name, not a token; a query on a bare host is still inspected
         self.assertTrue(r.non_secret_literal("https://productioncluster2026.example.com/keys/current.pem"))
-        self.assertFalse(r.non_secret_literal("https://x.org?token=abcdefghijklmnopqrstuvwxyz"))
+        self.assertFalse(r.non_secret_literal("https://x.org?tok" + "en=abcdefghijklmnopqrstuvwxyz"))
         self.assertFalse(r.non_secret_literal("https://x.org?ref=aB3dE5fG7hiJ9kL1mN3o"))  # token-shaped query on a bare host
         self.assertFalse(r.non_secret_literal("https://x.org/aB3dE5fG7h/iJ9kL1mN3o/cb.json"))
 
@@ -758,7 +758,7 @@ class SecretScanTests(unittest.TestCase):
     def test_secret_store_references_with_embedded_credentials(self):
         pw = "A1!correct-horse-" + "battery-staple"
         for line in ("DATABASE_" + "SECRET=vault://admin:" + pw + "@vault.example/secret/db",
-                     "DATABASE_" + "SECRET=ref+vault://x/y?api_key=abcdefghij" + "klmnop"):
+                     "DATABASE_" + "SECRET=ref+vault://x/y?api" + "_key=abcdefghij" + "klmnop"):
             self.assertTrue(r.scan_for_secrets(diff_adding(".env", line)), line)
         for line in ("DATABASE_" + "SECRET=vault://vault.example/secret/db", "DATABASE_" + "SECRET=op://vault/db/password"):
             self.assertEqual(r.scan_for_secrets(diff_adding(".env", line)), [], line)
@@ -2211,6 +2211,19 @@ class HardeningTests(unittest.TestCase):
             self.assertEqual(r.ignored_paths(raw, "o/r", "main"), many)
         self.assertEqual(calls, [])  # withheld without one API call per path
 
+    def test_url_query_credentials_anywhere(self):
+        tail = "Q9v7Lm2Rk8Zt4Yx6Np3Ws5Cu"
+        for line in ('const url = "https://api.company.internal/export?access' + '_token=' + tail + '";',
+                     "fetch(`https://api.x.io/v1?client" + "_secret=" + tail + "&a=1`)"):
+            self.assertTrue(r.scan_for_secrets(diff_adding("client.js", line)), line)
+        self.assertTrue(r.scan_for_secrets("", texts=[("PR description", "see https://api.x.io/e?access" + "_token=" + tail)]))
+        for line in ('const url = `https://api.x.io/export?access_token=${process.env.TOKEN}`;',
+                     'url = f"https://api.x.io/export?access_token={token}"',
+                     'url = "https://api.x.io/export?access_token=" + token',
+                     "https://example.com/cb?access_token=YOUR_ACCESS_TOKEN",
+                     "https://www.google.com/search?q=python&key=overview"):
+            self.assertEqual(r.scan_for_secrets(diff_adding("client.js", line)), [], line)
+
     def test_the_docs_example_uses_python3(self):
         self.assertIn("python3 .github/review/review.py", r.__doc__)
 
@@ -2239,7 +2252,7 @@ def run_with_fakes(comment, changed_files, input_tokens=1000, output_tokens=1000
                    stop_reason="end_turn", text="**Verdict:** fine", attempts=None, reject_task_budget=False,
                    minimize_fails=False, minimized_ids=(), list_fails=False, diff=None, pr_title="t", pr_body="b",
                    head_ref="f", base_ref="main", heads=None, diff_error=None, file_pages=None, permission=None,
-                   env=None, ignored=frozenset()):
+                   env=None, ignored=frozenset(), repo="o/r"):
     """Run run_review with fake gh/client. Returns (return_code, gh_calls, request_kwargs).
 
     `attempts` scripts successive API responses as dicts (stop_reason, text, output_tokens);
@@ -2259,6 +2272,8 @@ def run_with_fakes(comment, changed_files, input_tokens=1000, output_tokens=1000
                 raise (minimize_fails if isinstance(minimize_fails, BaseException)
                        else RuntimeError("gh api graphql failed: Resource not accessible by integration"))
             return ""
+        if a[:2] == ("repo", "view"):  # a local run without --repo
+            return json.dumps({"nameWithOwner": "me/checkout"})
         if a[:2] == ("pr", "view"):
             head = ""
             if heads:  # successive reads of the PR head, the last one repeating
@@ -2312,7 +2327,7 @@ def run_with_fakes(comment, changed_files, input_tokens=1000, output_tokens=1000
     try:
         with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
                 mock.patch.object(r, "ignored_paths", lambda raw, *a: set(ignored)):  # no real git: same in every repo
-            rc = r.run_review(types.SimpleNamespace(repo="o/r", pr="68", comment=comment, no_post=False, dry_run=False))
+            rc = r.run_review(types.SimpleNamespace(repo=repo, pr="68", comment=comment, no_post=False, dry_run=False))
     finally:
         r.gh, r.anthropic.Anthropic = old_gh, old_client
     return rc, calls, stream_kwargs
@@ -2552,6 +2567,24 @@ class RunTests(unittest.TestCase):
         self.assertEqual([a[a.index("-f") + 1] for a in collapsed], ["id=IC_7"])  # not the spoofed/other-app/null ones
         self.assertTrue(any("classifier: OUTDATED" in part for part in collapsed[0]))
         self.assertFalse(any(c[0][:3] == ("api", "-X", "PATCH") for c in calls))
+
+    def test_a_run_without_a_review_never_collapses_the_last_good_one(self):
+        for attempt in ({"stop_reason": "max_tokens", "text": "", "output_tokens": 64000},
+                        {"stop_reason": "end_turn", "text": "", "output_tokens": 10},
+                        {"stop_reason": "refusal", "text": "", "output_tokens": 5},
+                        {"stop_reason": "max_tokens", "text": "**Verdict:** half", "output_tokens": 64000}):
+            with self.subTest(attempt=attempt):
+                _, calls, _ = run_with_fakes("/review model=haiku max_tokens=64000", changed_files=1,
+                                             comments_page=self._page(), attempts=[attempt])
+                self.assertEqual(collapse_calls(calls), [], attempt)
+        _, calls, _ = run_with_fakes("/review model=haiku", changed_files=1, comments_page=self._page())
+        self.assertTrue(collapse_calls(calls))  # a finished review still supersedes the old one
+
+    def test_a_local_run_without_repo_posts_to_the_checkouts_repository(self):
+        rc, calls, _ = run_with_fakes("/review model=haiku", changed_files=1, repo="", env={"REPO": ""})
+        self.assertEqual(rc, 0)
+        posts = [c[0] for c in calls if c[0][:3] == ("api", "-X", "POST")]
+        self.assertTrue(posts and all("repos/me/checkout/" in " ".join(p) for p in posts), posts)
 
     def test_failures_never_collapse_the_last_good_review(self):
         with mock.patch.object(r, "call_model", side_effect=r.ReviewTimeout()):

@@ -1107,7 +1107,8 @@ def embedded_credential(value: str, fstring: bool = False) -> bool:
     `client_key` are explicit) needs a token-shaped value, not just eight characters (`?key=overview` is a search term)."""
     for m in CREDENTIAL_PARAM_RE.finditer(value):
         secret = m.group("v")
-        if is_reference(secret, '"') or placeholder_only(secret) or (fstring and is_fstring_reference(secret)):
+        if (is_reference(secret, '"') or placeholder_only(secret) or (fstring and is_fstring_reference(secret))
+                or JS_MEMBER_REF_RE.fullmatch(secret) or DOC_PLACEHOLDER_RE.fullmatch(secret)):
             continue
         prefix_words = re.split(r"[_.\-]+", value[m.start() + 1:m.start("n")].lower())
         generic = m.group("n").lower() in GENERIC_PARAMS and not any(word in CREDENTIAL_PREFIX_WORDS for word in prefix_words)
@@ -1119,6 +1120,21 @@ def embedded_credential(value: str, fstring: bool = False) -> bool:
                 or JS_MEMBER_REF_RE.fullmatch(secret)):
             return True
     return False
+
+
+# a documentation placeholder for a query value: YOUR_ACCESS_TOKEN, your-api-key, <token>, {{TOKEN}}
+DOC_PLACEHOLDER_RE = re.compile(r"(?i)(?:your|my|insert|replace)[_\-][A-Za-z_\-]{1,60}|<[A-Za-z_\- ]{1,60}>|\{\{\s*[A-Za-z_.]{1,60}\s*\}\}")
+URL_QUERY_RE = re.compile(r"""(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*://[^\s"'`<>()\[\]]{1,2000}""")
+
+
+class UrlQueryCredential:
+    """A credential in a URL's query string or fragment anywhere on a line (`?access_token=...`, `&client_secret=...`),
+    whatever the line assigns it to; the same reference, placeholder and generic-name rules as `embedded_credential`."""
+    def search(self, text: str):
+        for m in URL_QUERY_RE.finditer(text):
+            if CREDENTIAL_PARAM_RE.search(m.group()) and embedded_credential(m.group(), fstring=True):
+                return m
+        return None
 
 
 METADATA_KWARGS = frozenset((
@@ -1507,6 +1523,7 @@ SECRET_PATTERNS = [
     ("Hardcoded credential", AssignedCredential()),
     ("Env-style credential", ENV_ASSIGNMENT),
     ("Credential in a URL", UrlCredential()),  # after the name-based rules, so a named setting keeps its finding name
+    ("Credential in a URL", UrlQueryCredential()),
 ]
 # PEM bodies are 64-character base64 lines; a hunk that edits the middle of a key file has no BEGIN line.
 KEY_FILE_RE = re.compile(r"(?:\.pem|\.key|\.p12|\.pfx|\.ppk|\.asc|\.pgp)$|(?:^|/)id_(?:rsa|dsa|ecdsa|ed25519)$", re.I)
@@ -1920,7 +1937,13 @@ def run_review(args: argparse.Namespace) -> int:
     if not pr:
         print("PR number required", file=sys.stderr)
         return 2
-    repo_flag = ["--repo", repo] if repo else []
+    if not repo:  # a local run without --repo: the checkout's repository, so posting never targets repos//...
+        try:
+            repo = json.loads(gh("repo", "view", "--json", "nameWithOwner"))["nameWithOwner"]
+        except Exception as e:  # noqa: BLE001
+            print(f"Could not tell which repository this is; pass --repo OWNER/NAME ({e})", file=sys.stderr)
+            return 2
+    repo_flag = ["--repo", repo]
 
     # Only someone with real write access may spend the key (in Actions; a local run uses your own gh login).
     # The workflow always posts; a `--no-post` step added to it would skip this gate.
@@ -2112,7 +2135,9 @@ def run_review(args: argparse.Namespace) -> int:
         review = stale + warning + retry_note + text + footer
         print(review)
         if post:
-            post_review_comment(repo, pr, marker, review, also_collapse=(SCAN_MARKER, USAGE_MARKER))
+            # only a finished review supersedes earlier ones: an empty, cut-off or declined run leaves them visible
+            post_review_comment(repo, pr, marker, review, collapse_previous=produced and msg.stop_reason == "end_turn",
+                                also_collapse=(SCAN_MARKER, USAGE_MARKER))
             react(repo, comment_id, "rocket")
         return 0
 
