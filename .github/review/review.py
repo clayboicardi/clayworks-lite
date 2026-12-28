@@ -961,6 +961,9 @@ POWERSHELL_REF_RE = re.compile(r"\$(?:\{(?:env|script|global|local|using|private
 # names are plain words: `$My.Str0ngPassw0rd` is a variable plus literal text in bash, so it stays a candidate
 POWERSHELL_FILE_RE = re.compile(r"\.ps(?:m|d)?1$", re.I)
 IN_POWERSHELL = contextvars.ContextVar("in_powershell", default=False)  # set by secret_name for a .ps1/.psm1/.psd1 line
+PS_ASSIGNMENT = contextvars.ContextVar("ps_assignment", default=False)  # the name being judged carries a `$` sigil
+PS_HERE_START_RE = re.compile(r"@['\"]\s*$")  # a here-string opens at the end of a line
+PS_HERE_END_RE = re.compile(r"\s*['\"]@")  # and closes at the start of one
 POWERSHELL_MEMBER_RE = re.compile(r"\$[A-Za-z_]\w*(?:\.[A-Za-z_]\w*"
                                   r"|\[(?:'[A-Za-z_][A-Za-z0-9_ ]{0,60}'|\"[A-Za-z_][A-Za-z0-9_ ]{0,60}\"|\d{1,6})\]){1,8}")
 
@@ -973,7 +976,8 @@ def exempt_value(value: str, quote: str, code: bool = False) -> bool:
     return (is_reference(value, quote) or placeholder_only(value) or non_secret_literal(value)
             or (quote != "'" and bool(POWERSHELL_REF_RE.fullmatch(value)))  # single quotes never expand
             # a member lookup evaluates only in PowerShell: `$My.WinterPassword2026` in YAML or bash is literal text
-            or (not quote and IN_POWERSHELL.get() and bool(POWERSHELL_MEMBER_RE.fullmatch(value)))
+            # only a real `$NAME = $x.Member` statement: `NAME=$x.Member` in a here-string is text written to a file
+            or (not quote and IN_POWERSHELL.get() and PS_ASSIGNMENT.get() and bool(POWERSHELL_MEMBER_RE.fullmatch(value)))
             or (bool(RESOURCE_REF_RE.fullmatch(value)) and not embedded_credential(value))
             or (code and not quote and bool(SCREAMING_RE.fullmatch(value) or member_path_like(value))))
 
@@ -1508,14 +1512,22 @@ class EnvAssignment:
 
     def search(self, text: str, code: bool = False):
         for m in self.RUN.finditer(text):
-            if self._credential(text, m.group(1), m.end(), ":" in m.group(), "\n" in m.group(), code):
-                return m
+            sigil = PS_ASSIGNMENT.set(m.start(1) > 0 and text[m.start(1) - 1] == "$")
+            try:
+                if self._credential(text, m.group(1), m.end(), ":" in m.group(), "\n" in m.group(), code):
+                    return m
+            finally:
+                PS_ASSIGNMENT.reset(sigil)
         for m in self.DOCKER_ENV.finditer(text):
             if self._credential(text, m.group(1), m.end(), False, False, False):
                 return m
         for m in self.LOWER_RUN.finditer(text):  # a lowercase key: a literal in a config file, a quoted literal in source
-            if not m.group(1).isupper() and self._credential(text, m.group(1), m.end(), ":" in m.group(), "\n" in m.group(), code, True):
-                return m
+            sigil = PS_ASSIGNMENT.set(m.start(1) > 0 and text[m.start(1) - 1] == "$")
+            try:
+                if not m.group(1).isupper() and self._credential(text, m.group(1), m.end(), ":" in m.group(), "\n" in m.group(), code, True):
+                    return m
+            finally:
+                PS_ASSIGNMENT.reset(sigil)
         return None
 
     def _credential(self, text: str, name: str, pos: int, colon: bool, joined: bool, code: bool, lower: bool = False) -> bool:
@@ -1786,11 +1798,11 @@ def secret_name(text: str, code: bool = False, path: str = "") -> str | None:
         IN_POWERSHELL.reset(token)
 
 
-def file_secret(path: str, text: str, code: bool | None = None) -> str | None:
+def file_secret(path: str, text: str, code: bool | None = None, lang: str | None = None) -> str | None:
     """Credential name for a line of `path`. Content lines are judged by the file type; diff header and hunk header
     lines pass code=False (a path in a header is literal text, not an expression)."""
     name = secret_name(text, code=bool(CODE_FILE_RE.search(path)) if code is None else code,
-                       path=path if code is None else "")
+                       path=(path if lang is None else lang) if code is None else "")
     if not name and KEY_FILE_RE.search(path) and BASE64_LINE_RE.fullmatch(text.strip()):
         name = "Key material in a key file"
     if not name and code is None and pem_body_line(text):
@@ -1848,6 +1860,12 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
         # the run of consecutive full PEM body lines, held until it ends. Two or more are key material, one alone is
         # more likely a hash, and a run that ends at a visible END CERTIFICATE / END PUBLIC KEY line is public.
         public_block = {"old": False, "new": False}
+        # inside a PowerShell here-string (@'...'@ or @"..."@) the lines are text, not statements: no lookup exemptions
+        ps_here = {"old": False, "new": False}
+
+        def lang_path(side: str) -> str:
+            return "" if ps_here[side] else side_path[side]
+
         pem_run: dict[str, list[Finding]] = {"old": [], "new": []}
         emitted: set[int] = set()  # a context line sits in both sides' runs: report it once
 
@@ -1891,15 +1909,15 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
                     public_block[side] = True
                 elif "-----END " in content:
                     public_block[side] = False
-            name = next(filter(None, (file_secret(side_path[side], content) for side in touched)), None)
+            name = next(filter(None, (file_secret(side_path[side], content, lang=lang_path(side)) for side in touched)), None)
             if name == PEM_BODY_NAME and all(public_block[side] for side in touched):
                 name = None
             for side in touched:  # a name on one line, its quoted value on the next (on the same side of the diff)
                 prev_content, prev_name = prev[side]
                 if not name and prev_content is not None and not prev_name:
-                    name = secret_name(prev_content + "\n" + content, code=is_code[side], path=side_path[side])
+                    name = secret_name(prev_content + "\n" + content, code=is_code[side], path=lang_path(side))
             if not name:  # a block scalar, a triple-quoted string or a backslash-continued line spanning several lines
-                name = next(filter(None, (secret_name(extra, code=is_code[side], path=side_path[side])
+                name = next(filter(None, (secret_name(extra, code=is_code[side], path=lang_path(side))
                                           for side, extra in dict.fromkeys(extras))), None)
             for side in touched:  # "Bearer " / "A1b2" / "C3d4" on three or more lines: one header
                 run = literal_run[side]
@@ -1915,6 +1933,12 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
                     name = "Authorization header credential"
             for side in touched:
                 prev[side] = (content, name)
+            for side in touched:
+                if POWERSHELL_FILE_RE.search(side_path[side]):
+                    if ps_here[side] and PS_HERE_END_RE.match(content):
+                        ps_here[side] = False
+                    elif not ps_here[side] and PS_HERE_START_RE.search(content):
+                        ps_here[side] = True
             removed = line.startswith("-")
             finding = (f"{where} (removed line)", None, name) if removed else (where, new_ln, name)
             if name == PEM_BODY_NAME:

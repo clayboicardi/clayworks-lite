@@ -2281,6 +2281,12 @@ class HardeningTests(unittest.TestCase):
         self.assertTrue(r.scan_for_secrets("", texts=[("PR description", "DATABASE_" + "PASSWORD = " + winter)]))
         for line in ("$DATABASE_" + "PASSWORD = " + winter, "$x = $My.Str0ng" + "Passw0rd"):
             self.assertEqual(r.scan_for_secrets(diff_adding("setup.ps1", line)), [], line)  # a property lookup in PowerShell
+        here = ["$config = @'", "DATABASE_" + "PASSWORD=$My.Str0ng" + "Passw0rd", "'@", "$config | Set-Content .env"]
+        self.assertTrue(r.scan_for_secrets(diff_adding("setup.ps1", *here)))  # here-string text, not a statement
+        here2 = ['$text = @"', "$DATABASE_" + "PASSWORD = $My.Str0ng" + "Passw0rd", '"@', "$DATABASE_" + "PASSWORD = $config.DatabasePassword"]
+        bare = "DATABASE_" + "PASSWORD=$My.Str0ng" + "Passw0rd"
+        self.assertTrue(r.scan_for_secrets(diff_adding("setup.ps1", bare)))  # no `$` on the name: not a PowerShell statement
+        self.assertEqual([f[1] for f in r.scan_for_secrets(diff_adding("setup.ps1", *here2))], [3])  # inside: text; after: code
         obrien = "response = requests.get('https://api.example.com/export?name=O%27Brien&access_token=YOUR_ACCESS_TOKEN').json()"
         self.assertEqual(r.scan_for_secrets(diff_adding("docs/hooks.md", obrien)), [])
         self.assertEqual(r.scan_for_secrets("", texts=[("PR description", obrien)]), [])
