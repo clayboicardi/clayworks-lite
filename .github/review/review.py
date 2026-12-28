@@ -958,7 +958,8 @@ POWERSHELL_REF_RE = re.compile(r"\$(?:\{(?:env|script|global|local|using|private
                                r"|(?:env|script|global|local|using|private):[A-Za-z_]\w*)", re.I)
 # an unquoted PowerShell member or index lookup ($config.DatabasePassword, $cred.Password, $cfg['ApiKey']) whose member
 # names are plain words: `$My.Str0ngPassw0rd` is a variable plus literal text in bash, so it stays a candidate
-POWERSHELL_MEMBER_RE = re.compile(r"\$[A-Za-z_]\w*(?:\.(?:[A-Z]?[a-z]+|[A-Z]+(?![a-z]))+\d{0,2}"
+PS_WORDS = r"(?:[A-Z]?[a-z]+|[A-Z]+(?![a-z]))+\d{0,4}"  # api, Key, DatabasePassword2026; not Str0ngPassw0rd
+POWERSHELL_MEMBER_RE = re.compile(r"\$[A-Za-z_]\w*(?:\." + PS_WORDS + r"(?:_" + PS_WORDS + r")*"
                                   r"|\[(?:'[A-Za-z_][A-Za-z0-9_ ]{0,60}'|\"[A-Za-z_][A-Za-z0-9_ ]{0,60}\"|\d{1,6})\]){1,8}")
 
 
@@ -1203,7 +1204,8 @@ class UrlQueryCredential:
     trailing quotes, brackets or sentence punctuation, by `embedded_credential`'s reference, placeholder and generic-name
     rules."""
     def search(self, text: str):
-        for line in dict.fromkeys((text, urllib.parse.unquote(text))):
+        # decoded too (`access%5Ftoken`), but an encoded apostrophe (`O%27Brien`) decodes to a marker, never to a quote
+        for line in dict.fromkeys((text, urllib.parse.unquote(re.sub(r"%27", "\x00", text, flags=re.I)))):
             first = line.find("://")
             if first < 0:
                 continue

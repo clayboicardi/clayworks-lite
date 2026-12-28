@@ -2274,6 +2274,13 @@ class HardeningTests(unittest.TestCase):
         self.assertTrue(r.scan_for_secrets(diff_adding("setup.ps1", "$DATABASE_" + "PASSWORD = \"" + winter + "\"")))  # no lookup in a string
         nested = "response = requests.get('https://api.example.com/export?" + inner + "&access_token=YOUR_ACCESS_TOKEN').json()"
         self.assertEqual(r.scan_for_secrets(diff_adding("docs/hooks.md", nested)), [])
+        obrien = "response = requests.get('https://api.example.com/export?name=O%27Brien&access_token=YOUR_ACCESS_TOKEN').json()"
+        self.assertEqual(r.scan_for_secrets(diff_adding("docs/hooks.md", obrien)), [])
+        self.assertEqual(r.scan_for_secrets("", texts=[("PR description", obrien)]), [])
+        self.assertTrue(r.scan_for_secrets(diff_adding("docs/hooks.md", "https://x.io/l?pass" + "word=R7m2%27v9Qx2P8")))
+        for line in ("$API_" + "KEY = $config.api_key", "$DATABASE_" + "PASSWORD = $config.database_password",
+                     "$DATABASE_" + "PASSWORD = $config.DatabasePassword2026"):
+            self.assertEqual(r.scan_for_secrets(diff_adding("setup.ps1", line)), [], line)
         split = "r = requests.get('https://api.x.io/e?' + q + '&access_token=YOUR_ACCESS_TOKEN').json()"
         self.assertEqual(r.scan_for_secrets(diff_adding("docs/hooks.md", split)), [])
         decoy = "x = 'https://a.io'; curl \"https://b.io/l?pass" + "word=my-password'.R7m2v9Qx2\""
