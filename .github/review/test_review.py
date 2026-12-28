@@ -2366,6 +2366,21 @@ class HardeningTests(unittest.TestCase):
         cpp = ["std::cout << 'x';", 'const char* DATABASE_' + 'PASSWORD = "${DATABASE_PASSWORD}";']
         self.assertEqual(r.scan_for_secrets(diff_adding("app.cpp", *cpp)), [])  # `<< 'x'` in source is no heredoc
 
+    def test_heredoc_close_query_escapes_required_vars_and_ps_env_calls(self):
+        pw = "DATABASE_" + "PASSWORD=$correct" + "horsebattery"
+        self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", "cat > .env <<'EOF'", " EOF", pw, "EOF")))  # " EOF" closes nothing
+        self.assertEqual(r.scan_for_secrets(diff_adding("install.sh", "cat > .env <<-'EOF'", "x=1", "\tEOF", "DATABASE_" + "PASSWORD=$DB_PASSWORD")), [])
+        self.assertTrue(r.scan_for_secrets(diff_adding("install.sh", "cat > .env <<'EOF'", "\tEOF", pw, "EOF")))  # tabs only with <<-
+        enc = "https://api.company.internal/login?pass%77" + "ord=R7m2%26v9Qx2" + "P8Ws5Cu"
+        self.assertTrue(r.scan_for_secrets("", texts=[("PR description", enc)]))
+        self.assertTrue(r.scan_for_secrets(diff_adding("docs/api.md", enc)))
+        self.assertEqual(r.scan_for_secrets(diff_adding("hook.sh", "export API_" + "KEY=${ANTHROPIC_API_KEY:?ANTHROPIC_API_KEY_must_be_set}")), [])
+        self.assertTrue(r.scan_for_secrets(diff_adding("hook.sh", "export API_" + "KEY=${ANTHROPIC_API_KEY:-R7m2v9Qx2" + "P8Ws5Cu}")))  # a default is a value
+        for line in ("$API_" + "KEY = [Environment]::GetEnvironmentVariable('ANTHROPIC_API_KEY')",
+                     "$API_" + "KEY = [System.Environment]::GetEnvironmentVariable(\"ANTHROPIC_API_KEY\", 'User')"):
+            self.assertEqual(r.scan_for_secrets(diff_adding("install.ps1", line)), [], line)
+        self.assertTrue(r.scan_for_secrets(diff_adding("install.ps1", "$API_" + "KEY = 'R7m2v9Qx2P8" + "Ws5Cu'")))
+
     def test_the_docs_example_uses_python3(self):
         self.assertIn("python3 .github/review/review.py", r.__doc__)
 

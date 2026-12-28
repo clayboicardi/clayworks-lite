@@ -926,6 +926,8 @@ def is_reference(value: str, quote: str) -> bool:
     pos, found = 0, False
     for m in REF_TOKEN_RE.finditer(value):
         fallback, command = m.group(2), m.group(4)
+        if fallback is not None and value[m.start(2) - 1] == "?":
+            fallback = None  # `${VAR:?message}`: the shell prints it and exits, it is never the value
         if SECRET_SHAPED_NAME_RE.search(m.group(1) or m.group(3) or ""):
             return False  # `$R7m2v9Qx2P8Ws5Cu`: a password that starts with `$`, not a variable anyone names
         if fallback and not (placeholder_only(fallback) or is_reference(fallback, quote)):
@@ -964,12 +966,14 @@ POWERSHELL_REF_RE = re.compile(r"\$(?:\{(?:env|script|global|local|using|private
                                r"|(?:env|script|global|local|using|private):[A-Za-z_]\w*)", re.I)
 # an unquoted PowerShell member or index lookup ($config.DatabasePassword, $cred.Password, $cfg['ApiKey']) whose member
 # names are plain words: `$My.Str0ngPassw0rd` is a variable plus literal text in bash, so it stays a candidate
+# the unquoted value read for `$X = [Environment]::GetEnvironmentVariable('NAME')` stops at the quote: the call itself
+PS_ENV_CALL_RE = re.compile(r"\[(?:System\.)?Environment\]::GetEnvironmentVariable\(", re.I)
 POWERSHELL_FILE_RE = re.compile(r"\.ps(?:m|d)?1$", re.I)
 IN_POWERSHELL = contextvars.ContextVar("in_powershell", default=False)  # set by secret_name for a .ps1/.psm1/.psd1 line
 PS_ASSIGNMENT = contextvars.ContextVar("ps_assignment", default=False)  # the name being judged carries a `$` sigil
 LITERAL_BODY = contextvars.ContextVar("literal_body", default=False)  # inside a quoted heredoc or @'...'@ here-string
 # a quoted heredoc opener (`<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-'EOF'`): its body never expands; an unquoted one does
-HEREDOC_WORD_RE = re.compile(r"""(?<!<)<<(?!<)-?[ \t]*((?:[^\s'"\\<>|;&()]|'[^'\n]*'|"[^"\n]*"|\\.)+)""")
+HEREDOC_WORD_RE = re.compile(r"""(?<!<)<<(?!<)(-?)[ \t]*((?:[^\s'"\\<>|;&()]|'[^'\n]*'|"[^"\n]*"|\\.)+)""")
 # right before a name: `$` or a scoped `$script:` / `$global:` / `$local:` / `$private:` / `$using:` prefix
 PS_SIGIL_RE = re.compile(r"\$(?:(?:script|global|local|private|using):)?$", re.I)
 PS_HERE_START_RE = re.compile(r"@['\"]\s*$")  # a here-string opens at the end of a line
@@ -985,6 +989,7 @@ def exempt_value(value: str, quote: str, code: bool = False) -> bool:
     `NAME_KEY=correct.horse.battery.staple` there are candidates."""
     return (is_reference(value, quote) or placeholder_only(value) or non_secret_literal(value)
             or (quote != "'" and not LITERAL_BODY.get() and bool(POWERSHELL_REF_RE.fullmatch(value)))  # nor literal bodies
+            or (not quote and bool(PS_ENV_CALL_RE.fullmatch(value)))  # [Environment]::GetEnvironmentVariable('X')
             # a member lookup evaluates only in PowerShell: `$My.WinterPassword2026` in YAML or bash is literal text
             # only a real `$NAME = $x.Member` statement: `NAME=$x.Member` in a here-string is text written to a file
             or (not quote and IN_POWERSHELL.get() and PS_ASSIGNMENT.get() and bool(POWERSHELL_MEMBER_RE.fullmatch(value)))
@@ -1222,7 +1227,10 @@ class UrlQueryCredential:
     rules."""
     def search(self, text: str):
         # decoded too (`access%5Ftoken`), but an encoded apostrophe (`O%27Brien`) decodes to a marker, never to a quote
-        for line in dict.fromkeys((text, urllib.parse.unquote(re.sub(r"%27", "\x00", text, flags=re.I)))):
+        # decoded too (`pass%77ord`), but an encoded apostrophe or structural character (`%26` & `%23` # `%3D` =
+        # `%3F` ? or whitespace) decodes to a marker, so `R7m2%26v9...` stays one value and `O%27Brien` adds no quote
+        opaque = re.sub(r"%(?:27|26|23|3[dD]|3[fF]|2[bB]|20|09|0[aAdD])", "\x00", text)
+        for line in dict.fromkeys((text, urllib.parse.unquote(opaque))):
             first = line.find("://")
             if first < 0:
                 continue
@@ -2039,17 +2047,17 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
                 if state and state[0] == "ps":
                     if PS_HERE_END_RE.match(content):
                         ps_here[side] = None
-                elif state:  # a quoted heredoc ends at a line holding only its delimiter (`<<-` allows leading tabs)
-                    if content.strip() == state[2]:
+                elif state:  # a quoted heredoc ends at a line that IS its delimiter (`<<-` allows leading tabs, nothing else)
+                    if (content.lstrip("\t") if state[3] else content) == state[2]:
                         ps_here[side] = None
                 elif POWERSHELL_FILE_RE.search(side_path[side]) and PS_HERE_START_RE.search(content):
                     ps_here[side] = ("ps", content.rstrip().endswith("@'"), "")
                 elif not is_code[side]:  # shell, Markdown, config: `cout << 'x'` in source is no heredoc
                     for opener in HEREDOC_WORD_RE.finditer(content):
-                        word = opener.group(1)
+                        word = opener.group(2)
                         if any(q in word for q in "'\"\\") and live_shell_prefix(content[:opener.start()],
                                                                                shell=not side_path[side].endswith(".md")):
-                            ps_here[side] = ("sh", True, heredoc_delimiter(word))
+                            ps_here[side] = ("sh", True, heredoc_delimiter(word), bool(opener.group(1)))
                             break
             removed = line.startswith("-")
             finding = (f"{where} (removed line)", None, name) if removed else (where, new_ln, name)
