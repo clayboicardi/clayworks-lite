@@ -1130,15 +1130,16 @@ CLOSERS = {")": "(", ">": "<", "]": "[", "}": "{"}
 
 
 def cut_query_value(value: str) -> str:
-    """The value up to the first quote, backtick or angle bracket outside a `{...}` / `[...]` group: what surrounds a
-    URL in source or HTML (`...=YOUR_TOKEN">Export</a>`), not part of it; `{settings['TOKEN']}` keeps its quotes."""
+    """The value up to the first `"`, backtick or angle bracket outside a `{...}` / `[...]` group: characters RFC 3986
+    keeps out of a URL, so what surrounds it in source or HTML (`...=YOUR_TOKEN">Export</a>`). An apostrophe is a legal
+    URL character and stays (`password=R7m2'v9Qx2`); `{settings['TOKEN']}` keeps its quotes."""
     depth = 0
     for i, ch in enumerate(value):
         if ch in "{[":
             depth += 1
         elif ch in "}]":
             depth = max(0, depth - 1)
-        elif depth == 0 and ch in "\"'`<>":
+        elif depth == 0 and ch in "\"`<>":
             return value[:i]
     return value
 

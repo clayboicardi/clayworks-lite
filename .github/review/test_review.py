@@ -2229,6 +2229,12 @@ class HardeningTests(unittest.TestCase):
             self.assertTrue(r.scan_for_secrets(diff_adding("docs/api.md", leak)), leak)
         pw = "R7m2v9Q!"
         self.assertTrue(r.scan_for_secrets("", texts=[("PR description", "https://api.internal/login?pass" + "word=" + pw)]))
+        apostrophe = "R7m2'v9Qx2"
+        for leak in ('curl "https://api.internal/login?pass' + "word=" + apostrophe + '"',):
+            self.assertTrue(r.scan_for_secrets("", texts=[("PR description", leak)]), leak)
+            self.assertTrue(r.scan_for_secrets(diff_adding("docs/api.md", leak)), leak)
+        single = "<a href='https://example.com/export?access_token=YOUR_ACCESS_TOKEN'>Export</a>"
+        self.assertEqual(r.scan_for_secrets(diff_adding("docs/index.html", single)), [])
         html = '<a href="https://example.com/export?access_token=YOUR_ACCESS_TOKEN">Export</a>'
         self.assertEqual(r.scan_for_secrets("", texts=[("PR description", html)]), [])
         self.assertEqual(r.scan_for_secrets(diff_adding("docs/index.html", html)), [])
