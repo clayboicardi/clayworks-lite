@@ -1795,6 +1795,34 @@ class MultiLine:
         return extra
 
 
+def heredoc_delimiter(word: str) -> str:
+    """Bash quote removal on a heredoc word: `'EOF'`, `"EOF"`, `\\EOF`, `E"OF"` and ANSI-C `$'EOF'` all end at EOF, while
+    a `$` inside quotes is kept (`'EOF$'` ends at `EOF$`)."""
+    out, quote, i = [], "", 0
+    while i < len(word):
+        ch = word[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif quote == '"' and ch == "\\" and i + 1 < len(word):
+                i += 1
+                out.append(word[i])
+            else:
+                out.append(ch)
+        elif ch == "$" and word.startswith("$'", i):  # ANSI-C quoting opens here: the `$` is syntax
+            quote = "'"
+            i += 1
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "\\" and i + 1 < len(word):
+            i += 1
+            out.append(word[i])
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def live_shell_prefix(prefix: str, shell: bool = True) -> bool:
     """Whether shell text up to a `<<` leaves it live: no comment has started (`#` at the start or after whitespace)
     and no quote is open in the innermost command, so `# use cat <<'EOF'` or `echo "cat <<'EOF'"` opens no heredoc
@@ -2009,8 +2037,7 @@ def scan_for_secrets(raw_diff: str, texts=(), ignored: "set[str] | frozenset[str
                         word = opener.group(1)
                         if any(q in word for q in "'\"\\") and live_shell_prefix(content[:opener.start()],
                                                                                shell=not side_path[side].endswith(".md")):
-                            # quote removal, ANSI-C `$'EOF'` included: the delimiter is EOF
-                            ps_here[side] = ("sh", True, re.sub(r"""\$(?=')|['"]|\\(?=.)""", "", word))
+                            ps_here[side] = ("sh", True, heredoc_delimiter(word))
                             break
             removed = line.startswith("-")
             finding = (f"{where} (removed line)", None, name) if removed else (where, new_ln, name)
