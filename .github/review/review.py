@@ -1129,6 +1129,27 @@ QUERY_VALUE_TRAIL = "\"'`)>]}.,;:!?"
 CLOSERS = {")": "(", ">": "<", "]": "[", "}": "{"}
 
 
+def cut_query_value(value: str) -> str:
+    """The value up to the first quote, backtick or angle bracket outside a `{...}` / `[...]` group: what surrounds a
+    URL in source or HTML (`...=YOUR_TOKEN">Export</a>`), not part of it; `{settings['TOKEN']}` keeps its quotes."""
+    depth = 0
+    for i, ch in enumerate(value):
+        if ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch in "\"'`<>":
+            return value[:i]
+    return value
+
+
+def explicit_reference(value: str) -> bool:
+    """A lookup or documentation placeholder, never a literal: `${X}`, `{settings['X']}`, `${cfg.x}`, `YOUR_TOKEN`."""
+    return bool(is_reference(value, '"') or placeholder_only(value) or is_fstring_reference(value)
+                or FSTRING_SIMPLE_REF_RE.fullmatch(value) or JS_MEMBER_REF_RE.fullmatch(value)
+                or DOC_PLACEHOLDER_RE.fullmatch(value))
+
+
 def trim_query_value(value: str) -> str:
     """`{settings['TOKEN']}"` -> `{settings['TOKEN']}`, `YOUR_TOKEN.` -> `YOUR_TOKEN`, `<token>).` -> `<token>`: a closer
     is trimmed only while the value has no opener left for it, so an interpolation or `<placeholder>` stays whole."""
@@ -1157,9 +1178,11 @@ class UrlQueryCredential:
             if first < 0:
                 continue
             for m in CREDENTIAL_PARAM_RE.finditer(line, first):
-                trimmed = trim_query_value(m.group("v"))
-                piece = line[m.start():m.start("v")] + trimmed
-                if len(trimmed) >= 8 and embedded_credential(piece, fstring=True):
+                value = cut_query_value(m.group("v"))
+                # trimming only helps recognise a reference; detection judges the value with its own punctuation
+                if explicit_reference(value) or explicit_reference(trim_query_value(value)):
+                    continue
+                if len(value) >= 8 and embedded_credential(line[m.start():m.start("v")] + value, fstring=True):
                     return m
         return None
 

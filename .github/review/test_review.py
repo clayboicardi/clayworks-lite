@@ -2227,6 +2227,13 @@ class HardeningTests(unittest.TestCase):
                      "https://[2001:db8::1]/export?access" + "_token=" + tail):
             self.assertTrue(r.scan_for_secrets("", texts=[("PR description", leak)]), leak)
             self.assertTrue(r.scan_for_secrets(diff_adding("docs/api.md", leak)), leak)
+        pw = "R7m2v9Q!"
+        self.assertTrue(r.scan_for_secrets("", texts=[("PR description", "https://api.internal/login?pass" + "word=" + pw)]))
+        html = '<a href="https://example.com/export?access_token=YOUR_ACCESS_TOKEN">Export</a>'
+        self.assertEqual(r.scan_for_secrets("", texts=[("PR description", html)]), [])
+        self.assertEqual(r.scan_for_secrets(diff_adding("docs/index.html", html)), [])
+        real_html = '<a href="https://api.x.io/export?access' + "_token=" + tail + '">Export</a>'
+        self.assertTrue(r.scan_for_secrets(diff_adding("docs/index.html", real_html)))
         prose = "Call https://example.com/export?access_token=YOUR_ACCESS_TOKEN."
         self.assertEqual(r.scan_for_secrets("", texts=[("PR description", prose)]), [])
         self.assertEqual(r.scan_for_secrets(diff_adding("docs/api.md", prose + " Then (see https://x.io/a?token=<token>).")), [])
