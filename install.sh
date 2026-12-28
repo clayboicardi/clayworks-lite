@@ -680,7 +680,7 @@ run_verify() {
     for s in clayworks-lite-nudge clayworks-lite-memory-routing clayworks-lite-heartbeat-concept; do
         local f="${CLAUDE_DIR}/skills/${s}/SKILL.md"
         if [[ -f "$f" ]]; then
-            if head -1 "$f" | grep -q '^---$'; then
+            if grep -q '^---$' <<<"$(head -1 "$f")"; then
                 verify_check "${s}" pass "SKILL.md present + frontmatter ok"
             else
                 verify_check "${s}" fail "SKILL.md present but frontmatter missing/malformed"
@@ -706,7 +706,7 @@ run_verify() {
     for h in userpromptsubmit pretooluse posttooluse sessionstart sessionend stop subagentstart subagentstop; do
         local f="${CLAUDE_DIR}/hooks/examples/${h}.sh"
         if [[ -f "$f" ]]; then
-            if head -1 "$f" | grep -q '^#!/usr/bin/env bash'; then
+            if grep -q '^#!/usr/bin/env bash' <<<"$(head -1 "$f")"; then
                 verify_check "hooks/examples/${h}.sh" pass "present + shebang ok"
             else
                 verify_check "hooks/examples/${h}.sh" fail "present but shebang missing/corrupt (LF vs CRLF?)"
